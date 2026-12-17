@@ -11,6 +11,7 @@ from PySide6.QtCore import QThread, Signal
 
 from agent.remote_client import RemoteAgentClient, RemoteAgentError
 from agent.remote_protocol import RemoteProtocolError
+from agent.remote_tls import normalize_fingerprint
 
 _KNOWN_STATES = frozenset({"running", "stopping", "succeeded", "failed", "stopped"})
 _MIN_TOKEN_LEN = 24
@@ -36,6 +37,7 @@ def create_remote_client(
     *,
     env: Mapping[str, str] | None = None,
     ssl_context: Any = None,
+    fingerprint: str | None = None,
 ) -> RemoteAgentClient:
     """根据 GUI 设置创建远端客户端；不发起网络请求，也不泄露令牌。"""
     settings = gui_settings if isinstance(gui_settings, Mapping) else {}
@@ -74,10 +76,21 @@ def create_remote_client(
 
     raw_ca = settings.get("remote_agent_ca_file")
     ca_file = raw_ca.strip() if isinstance(raw_ca, str) and raw_ca.strip() else None
-    kwargs: dict[str, Any] = {"ca_file": ca_file}
-    if ssl_context is not None:
-        kwargs["ssl_context"] = ssl_context
+    if fingerprint is None:
+        raw_fingerprint = settings.get("remote_agent_fingerprint")
+        pin = (
+            raw_fingerprint.strip()
+            if isinstance(raw_fingerprint, str) and raw_fingerprint.strip()
+            else None
+        )
+    else:
+        pin = str(fingerprint).strip() or None
     try:
+        if pin is not None:
+            pin = normalize_fingerprint(pin)
+        kwargs: dict[str, Any] = {"ca_file": ca_file, "fingerprint": pin}
+        if ssl_context is not None:
+            kwargs["ssl_context"] = ssl_context
         return RemoteAgentClient(url, token, **kwargs)
     except Exception as exc:  # ValueError/OSError/SSL 错误都转成可操作提示
         message = str(exc) or "远端 Agent 客户端配置无效"

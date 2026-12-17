@@ -15,7 +15,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from agent import remote_client as _remote_client_module  # noqa: E402
-from agent.remote_client import RemoteAgentClient, RemoteAgentError  # noqa: E402
+from agent.remote_client import (  # noqa: E402
+    RemoteAgentClient,
+    RemoteAgentError,
+    probe_agent_fingerprint,
+)
 from agent.remote_protocol import (  # noqa: E402
     ALLOWED_ENVS,
     ALLOWED_LEVELS,
@@ -58,6 +62,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--token-env", default="DFMAA_AGENT_TOKEN", help="保存 Bearer 令牌的环境变量名"
     )
     parser.add_argument("--ca-file", default=None, help="自签名证书使用的 CA 文件")
+    parser.add_argument(
+        "--fingerprint",
+        default=None,
+        help="信任的远端 TLS 证书 SHA-256 指纹（与 --ca-file 二选一）",
+    )
     parser.add_argument("--timeout", type=float, default=10.0, help="请求超时秒数")
     parser.add_argument(
         "--config",
@@ -65,6 +74,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="本地 user_config.yaml 路径（默认仓库根目录，仅 start 使用）",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("fingerprint", help="读取远端 TLS 证书指纹（不发送令牌）")
 
     subparsers.add_parser("ping", help="检查 Agent 是否在线")
 
@@ -145,6 +156,7 @@ def _create_client(args: argparse.Namespace, token: str) -> RemoteAgentClient:
         args.url,
         token,
         ca_file=getattr(args, "ca_file", None) or None,
+        fingerprint=getattr(args, "fingerprint", None) or None,
         timeout=float(getattr(args, "timeout", 10.0)),
     )
 
@@ -168,6 +180,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             message = getattr(exc, "message", None) or str(exc)
             print(f"本地任务配置无效: {message}", file=sys.stderr)
             return 1
+
+    if command == "fingerprint":
+        try:
+            value = probe_agent_fingerprint(
+                args.url, timeout=float(getattr(args, "timeout", 10.0))
+            )
+        except (ValueError, OSError, RemoteAgentError) as exc:
+            print(f"读取远端证书指纹失败: {exc}", file=sys.stderr)
+            return 1
+        print(value)
+        return 0
 
     token_env = getattr(args, "token_env", "DFMAA_AGENT_TOKEN")
     token = os.environ.get(token_env, "")

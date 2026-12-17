@@ -217,9 +217,21 @@ class SettingsPage(ScrollArea):
         grp_remote.addSettingCard(c_remote_url)
         self._cards.append(c_remote_url)
 
+        c_remote_fp = SettingsRowCard(
+            "远端 Agent 证书指纹（推荐）",
+            "远端 Agent 启动终端会打印 TLS 证书 SHA-256 指纹；填入后每次连接都固定校验该证书。使用「远端 Agent」弹窗可一键读取并核对指纹",
+            container,
+        )
+        self.edit_remote_fingerprint = LineEdit(c_remote_fp)
+        self.edit_remote_fingerprint.setPlaceholderText("AA:BB:CC:…（SHA-256，与根证书二选一）")
+        self.edit_remote_fingerprint.setMinimumWidth(320)
+        c_remote_fp.add_control(self.edit_remote_fingerprint)
+        grp_remote.addSettingCard(c_remote_fp)
+        self._cards.append(c_remote_fp)
+
         c_remote_ca = SettingsRowCard(
             "远端 Agent 根证书（可选）",
-            "自签名或内网 CA 的 PEM 证书文件；留空使用系统默认证书校验（仍强制校验主机名）",
+            "与证书指纹二选一；自签名或内网 CA 的 PEM 证书文件，留空使用系统默认证书校验",
             container,
         )
         self.edit_remote_ca = LineEdit(c_remote_ca)
@@ -375,6 +387,9 @@ class SettingsPage(ScrollArea):
 
             self.combo_run_mode.setCurrentIndex(1 if str(gs.get("run_mode", "local")) == "remote" else 0)
             self.edit_remote_url.setText(str(gs.get("remote_agent_url") or ""))
+            self.edit_remote_fingerprint.setText(
+                str(gs.get("remote_agent_fingerprint") or "")
+            )
             self.edit_remote_ca.setText(str(gs.get("remote_agent_ca_file") or ""))
             self._update_remote_controls_enabled()
 
@@ -410,6 +425,8 @@ class SettingsPage(ScrollArea):
         self.combo_run_mode.currentIndexChanged.connect(self._on_run_mode_selected)
         self.edit_remote_url.textChanged.connect(self._schedule_remote_save)
         self.edit_remote_url.editingFinished.connect(self._flush_remote_gui_settings)
+        self.edit_remote_fingerprint.textChanged.connect(self._schedule_remote_save)
+        self.edit_remote_fingerprint.editingFinished.connect(self._flush_remote_gui_settings)
         self.edit_remote_ca.textChanged.connect(self._schedule_remote_save)
         self.edit_remote_ca.editingFinished.connect(self._flush_remote_gui_settings)
         self.btn_browse_remote_ca.clicked.connect(self._browse_remote_ca)
@@ -463,6 +480,7 @@ class SettingsPage(ScrollArea):
     def _update_remote_controls_enabled(self) -> None:
         remote = self.combo_run_mode.currentIndex() == 1
         self.edit_remote_url.setEnabled(remote)
+        self.edit_remote_fingerprint.setEnabled(remote)
         self.edit_remote_ca.setEnabled(remote)
         self.btn_browse_remote_ca.setEnabled(remote)
         self.btn_test_remote.setEnabled(remote and self._remote_test_worker is None)
@@ -493,6 +511,7 @@ class SettingsPage(ScrollArea):
         self.state.save_gui_settings(
             {
                 "remote_agent_url": self.edit_remote_url.text().strip(),
+                "remote_agent_fingerprint": self.edit_remote_fingerprint.text().strip(),
                 "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
             }
         )
@@ -507,6 +526,7 @@ class SettingsPage(ScrollArea):
             {
                 "run_mode": "remote",
                 "remote_agent_url": self.edit_remote_url.text().strip(),
+                "remote_agent_fingerprint": self.edit_remote_fingerprint.text().strip(),
                 "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
             }
         )
@@ -565,6 +585,8 @@ class SettingsPage(ScrollArea):
         )
         if path:
             self.edit_remote_ca.setText(os.path.normpath(path))
+            if self.edit_remote_fingerprint.text().strip():
+                self.edit_remote_fingerprint.clear()
             self._flush_remote_gui_settings()
 
     def _flush_cdp_port(self) -> None:

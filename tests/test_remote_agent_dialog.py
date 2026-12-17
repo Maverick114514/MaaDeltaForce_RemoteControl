@@ -156,6 +156,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
                 "run_mode": "remote",
                 "remote_agent_url": "https://new-agent.example:9443",
                 "remote_agent_ca_file": r"D:\ca\root.pem",
+                "remote_agent_fingerprint": "",
                 "plan_mode": "queue",
                 "env": "prod",
                 "profit_level": "1",
@@ -307,6 +308,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
                 "run_mode": "remote",
                 "remote_agent_url": "https://saved-agent.example:9443",
                 "remote_agent_ca_file": "",
+                "remote_agent_fingerprint": "",
             },
         )
         self.assertEqual(self.state.started, [])
@@ -377,6 +379,56 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.assertEqual(dialog.combo_task.currentIndex(), 2)
         self.assertIn("仅识别状态", dialog.task_summary_lbl.text())
         self.assertEqual(dialog.page_stack.currentIndex(), 0)
+
+    def test_save_connection_persists_normalized_fingerprint(self):
+        dialog = self._dialog()
+        fingerprint = ":".join(["AB"] * 32)
+        dialog.edit_ca.setText("")
+        dialog.edit_fingerprint.setText("sha256:" + fingerprint.lower())
+        env = dict(os.environ)
+        env["DFMAA_AGENT_TOKEN"] = TOKEN
+        with mock.patch.dict(os.environ, env, clear=True):
+            dialog.btn_save_connection.click()
+        saved = self.state.saved_gui[-1]
+        self.assertEqual(saved["remote_agent_fingerprint"], fingerprint)
+        self.assertEqual(saved["remote_agent_ca_file"], "")
+        self.assertEqual(dialog.edit_fingerprint.text(), fingerprint)
+
+    def test_save_connection_rejects_fingerprint_and_ca_together(self):
+        dialog = self._dialog()
+        fingerprint = ":".join(["AB"] * 32)
+        dialog.edit_ca.setText(r"C:\certs\root.pem")
+        dialog.edit_fingerprint.setText(fingerprint)
+        env = dict(os.environ)
+        env["DFMAA_AGENT_TOKEN"] = TOKEN
+        with mock.patch.dict(os.environ, env, clear=True):
+            dialog.btn_save_connection.click()
+        self.assertEqual(self.state.saved_gui, [])
+        self.assertIn("只能填写一种", dialog.notice_lbl.text())
+
+    def test_fingerprint_ready_requires_confirmation_and_clears_ca(self):
+        from agent.remote_tls import normalize_fingerprint
+
+        fingerprint = ":".join(["AB"] * 32)
+        dialog = self._dialog()
+        dialog.edit_ca.setText(r"C:\certs\root.pem")
+        with mock.patch.object(
+            dialog, "_confirm_fingerprint", return_value=True
+        ) as confirm:
+            dialog._on_fingerprint_ready(fingerprint.lower())
+        confirm.assert_called_once_with("https://agent.example:8765", fingerprint)
+        self.assertEqual(dialog.edit_fingerprint.text(), fingerprint)
+        self.assertEqual(dialog.edit_ca.text(), "")
+        self.assertIn("已填入并固定远端证书指纹", dialog.notice_lbl.text())
+        self.assertEqual(normalize_fingerprint(dialog.edit_fingerprint.text()), fingerprint)
+
+        other = self._dialog()
+        other.edit_ca.setText(r"C:\certs\root.pem")
+        with mock.patch.object(other, "_confirm_fingerprint", return_value=False):
+            other._on_fingerprint_ready(fingerprint)
+        self.assertEqual(other.edit_fingerprint.text(), "")
+        self.assertEqual(other.edit_ca.text(), r"C:\certs\root.pem")
+        self.assertIn("取消", other.notice_lbl.text())
 
     def test_start_button_disabled_while_task_running(self):
         self.state.is_running = True

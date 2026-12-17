@@ -11,6 +11,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -18,9 +19,12 @@ import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.util.Collection;
 import java.util.Locale;
 import java.util.UUID;
@@ -29,7 +33,10 @@ import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 /** DFMAA 远端 Agent HTTP(S) 协议的最小 Android 客户端（仅使用系统 API，无第三方依赖）。 */
 final class AgentApi {
@@ -135,6 +142,144 @@ final class AgentApi {
         buildSslContext(caFile);
     }
 
+    /** 与桌面端一致：SHA-256 指纹可带冒号/连字符，可带 sha256: 前缀；返回大写冒号分隔格式。 */
+    static String normalizeFingerprint(String raw) throws ApiException {
+        if (raw == null) {
+            throw new ApiException("invalid_request", "证书指纹不能为空", 0, false);
+        }
+        String text = raw.trim();
+        if (text.toLowerCase(Locale.ROOT).startsWith("sha256:")) {
+            text = text.substring(7).trim();
+        }
+        String compact = text.replace(":", " ").replace("-", " ").replaceAll("\\s+", "");
+        if (compact.length() != 64 || !compact.matches("[0-9a-fA-F]{64}")) {
+            throw new ApiException("invalid_request",
+                    "证书指纹必须是 SHA-256（64 个十六进制字符，可带冒号分隔）", 0, false);
+        }
+        String upper = compact.toUpperCase(Locale.ROOT);
+        StringBuilder builder = new StringBuilder(95);
+        for (int i = 0; i < upper.length(); i += 2) {
+            if (i > 0) {
+                builder.append(':');
+            }
+            builder.append(upper, i, i + 2);
+        }
+        return builder.toString();
+    }
+
+    private static byte[] hexToBytes(String fingerprint) {
+        String compact = fingerprint.replace(":", "");
+        byte[] result = new byte[compact.length() / 2];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = (byte) Integer.parseInt(compact.substring(i * 2, i * 2 + 2), 16);
+        }
+        return result;
+    }
+
+    /** 证书指纹固定：只信任与固定 SHA-256 完全一致的服务器证书（证书即身份）。 */
+    private static SSLContext buildPinSslContext(String fingerprint) throws ApiException {
+        final byte[] expected = hexToBytes(normalizeFingerprint(fingerprint));
+        try {
+            X509TrustManager pinManager = new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType)
+                        throws CertificateException {
+                    throw new CertificateException("客户端证书不受信任");
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType)
+                        throws CertificateException {
+                    if (chain == null || chain.length == 0) {
+                        throw new CertificateException("服务器未提供证书");
+                    }
+                    try {
+                        byte[] actual = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
+                        if (!MessageDigest.isEqual(actual, expected)) {
+                            throw new CertificateException("服务器证书指纹与固定值不一致");
+                        }
+                    } catch (CertificateException e) {
+                        throw e;
+                    } catch (Exception e) {
+                        throw new CertificateException("无法校验服务器证书指纹");
+                    }
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            };
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(null, new TrustManager[]{pinManager}, new SecureRandom());
+            return context;
+        } catch (Exception e) {
+            throw new ApiException("tls_config_error", "无法初始化证书指纹校验", 0, false);
+        }
+    }
+
+    /**
+     * 与远端完成 TLS 握手并返回服务器证书 SHA-256 指纹。
+     * 仅用于首次信任前读取指纹，不发送任何 HTTP 数据或令牌；因此握手阶段不校验证书链。
+     */
+    static String probeFingerprint(String baseUrl, int timeoutMs) throws ApiException {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (!normalized.toLowerCase(Locale.ROOT).startsWith("https://")) {
+            throw new ApiException("invalid_request", "只有 https:// 地址才能读取证书指纹", 0, false);
+        }
+        URL url;
+        try {
+            url = new URL(normalized);
+        } catch (Exception e) {
+            throw new ApiException("invalid_request", "远端 Agent URL 格式不正确", 0, false);
+        }
+        String host = url.getHost();
+        int port = url.getPort() == -1 ? 443 : url.getPort();
+        try {
+            SSLContext probeContext = SSLContext.getInstance("TLS");
+            probeContext.init(null, new TrustManager[]{new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            }}, new SecureRandom());
+            try (SSLSocket socket = (SSLSocket) probeContext.getSocketFactory().createSocket()) {
+                socket.connect(new InetSocketAddress(host, port), Math.max(1000, timeoutMs));
+                socket.setSoTimeout(Math.max(1000, timeoutMs));
+                socket.startHandshake();
+                Certificate[] chain = socket.getSession().getPeerCertificates();
+                if (chain == null || chain.length == 0 || !(chain[0] instanceof X509Certificate)) {
+                    throw new ApiException("probe_failed", "远端未提供有效的 TLS 证书", 0, false);
+                }
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
+                StringBuilder builder = new StringBuilder(95);
+                for (int i = 0; i < digest.length; i++) {
+                    if (i > 0) {
+                        builder.append(':');
+                    }
+                    builder.append(String.format(Locale.ROOT, "%02X", digest[i] & 0xff));
+                }
+                return builder.toString();
+            }
+        } catch (ApiException e) {
+            throw e;
+        } catch (SocketTimeoutException e) {
+            throw new ApiException("probe_failed", "读取远端证书指纹超时", 0, false);
+        } catch (SSLException e) {
+            throw new ApiException("probe_failed", "TLS 握手失败，无法读取证书指纹", 0, false);
+        } catch (Exception e) {
+            throw new ApiException("probe_failed", "读取远端证书指纹失败", 0, false);
+        }
+    }
+
     private static SSLContext buildSslContext(File caFile) throws ApiException {
         if (caFile == null || !caFile.isFile()) {
             throw new ApiException("tls_config_error", "CA 证书文件不存在，请重新选择", 0, false);
@@ -175,11 +320,22 @@ final class AgentApi {
             String baseUrl,
             String token,
             File caFile,
+            String fingerprint,
             String command,
             JSONObject payload,
             String requestId) throws ApiException {
         String normalized = normalizeBaseUrl(baseUrl);
         validateToken(token);
+        String pin = fingerprint == null ? "" : fingerprint.trim();
+        if (!pin.isEmpty()) {
+            pin = normalizeFingerprint(pin);
+        }
+        if (caFile != null && !pin.isEmpty()) {
+            throw new ApiException("tls_config_error", "证书指纹与 CA 证书只能填写一种", 0, false);
+        }
+        if (!pin.isEmpty() && !normalized.toLowerCase(Locale.ROOT).startsWith("https://")) {
+            throw new ApiException("tls_config_error", "http:// 连接不能使用证书指纹", 0, false);
+        }
         if (requestId == null) {
             requestId = newRequestId();
         }
@@ -214,12 +370,19 @@ final class AgentApi {
             connection.setRequestProperty("Authorization", "Bearer " + token);
             if (connection instanceof HttpsURLConnection) {
                 HttpsURLConnection https = (HttpsURLConnection) connection;
-                if (caFile != null) {
+                if (!pin.isEmpty()) {
+                    SSLContext sslContext = buildPinSslContext(pin);
+                    https.setSSLSocketFactory(sslContext.getSocketFactory());
+                    // SSLSocketFactory 已强制只接受固定指纹的证书，证书本身即身份；
+                    // 固定指纹模式不依赖证书 SAN 与访问地址（如穿透域名/IP）一致。
+                    https.setHostnameVerifier((hostname, session) -> true);
+                } else if (caFile != null) {
                     SSLContext sslContext = buildSslContext(caFile);
                     https.setSSLSocketFactory(sslContext.getSocketFactory());
+                    https.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                } else {
+                    https.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
                 }
-                // 始终保持证书链与主机名校验开启，禁止绕过。
-                https.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
             }
             try (OutputStream output = connection.getOutputStream()) {
                 output.write(body);
@@ -326,26 +489,30 @@ final class AgentApi {
         return output.toByteArray();
     }
 
-    static JSONObject ping(String baseUrl, String token, File caFile) throws ApiException {
-        return request(baseUrl, token, caFile, "ping", new JSONObject(), null);
+    static JSONObject ping(String baseUrl, String token, File caFile, String fingerprint) throws ApiException {
+        return request(baseUrl, token, caFile, fingerprint, "ping", new JSONObject(), null);
     }
 
     static JSONObject startJob(
-            String baseUrl, String token, File caFile, JSONObject payload, String requestId)
+            String baseUrl, String token, File caFile, String fingerprint,
+            JSONObject payload, String requestId)
             throws ApiException {
-        return request(baseUrl, token, caFile, "start_job", payload, requestId);
+        return request(baseUrl, token, caFile, fingerprint, "start_job", payload, requestId);
     }
 
-    static JSONObject getStatus(String baseUrl, String token, File caFile) throws ApiException {
-        return request(baseUrl, token, caFile, "get_status", new JSONObject(), null);
+    static JSONObject getStatus(
+            String baseUrl, String token, File caFile, String fingerprint) throws ApiException {
+        return request(baseUrl, token, caFile, fingerprint, "get_status", new JSONObject(), null);
     }
 
-    static JSONObject stopJob(String baseUrl, String token, File caFile) throws ApiException {
-        return request(baseUrl, token, caFile, "stop_job", new JSONObject(), null);
+    static JSONObject stopJob(
+            String baseUrl, String token, File caFile, String fingerprint) throws ApiException {
+        return request(baseUrl, token, caFile, fingerprint, "stop_job", new JSONObject(), null);
     }
 
     static JSONObject getLogs(
-            String baseUrl, String token, File caFile, int tail, Integer sinceSeq) throws ApiException {
+            String baseUrl, String token, File caFile, String fingerprint,
+            int tail, Integer sinceSeq) throws ApiException {
         JSONObject payload = new JSONObject();
         try {
             payload.put("tail", tail);
@@ -355,6 +522,6 @@ final class AgentApi {
         } catch (JSONException e) {
             throw new ApiException("invalid_request", "无法构造日志请求", 0, false);
         }
-        return request(baseUrl, token, caFile, "get_logs", payload, null);
+        return request(baseUrl, token, caFile, fingerprint, "get_logs", payload, null);
     }
 }

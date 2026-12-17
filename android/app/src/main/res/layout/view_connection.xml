@@ -22,7 +22,7 @@
             <TextView
                 style="@style/Label.Muted"
                 android:layout_marginTop="6dp"
-                android:text="手机与远端 Agent 需网络互通。公网地址必须使用 https，自签名证书请导入 CA PEM；令牌只保存在本机，不写入日志。" />
+                android:text="手机与远端 Agent 需网络互通。公网地址必须使用 https；首次连接推荐点击「读取并核对指纹」。令牌只保存在本机，不写入日志。" />
 
             <TextView
                 style="@style/FieldLabel"
@@ -82,12 +82,30 @@
 
             <TextView
                 style="@style/FieldLabel"
-                android:text="CA 证书（可选，PEM 格式）" />
+                android:text="证书指纹（推荐，SHA-256；与 CA 证书二选一）" />
+
+            <EditText
+                android:id="@+id/edit_fingerprint"
+                style="@style/Input"
+                android:hint="点击下方按钮读取，或粘贴 AA:BB:CC:…"
+                android:importantForAutofill="no"
+                android:inputType="textVisiblePassword"
+                android:singleLine="true" />
+
+            <Button
+                android:id="@+id/btn_fetch_fingerprint"
+                style="@style/Btn.Secondary"
+                android:layout_marginTop="8dp"
+                android:text="读取并核对指纹" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="CA 证书（可选高级项，PEM 格式；与证书指纹二选一）" />
 
             <EditText
                 android:id="@+id/edit_ca"
                 style="@style/Input"
-                android:hint="留空则使用系统信任的证书"
+                android:hint="留空则使用证书指纹或系统信任的证书"
                 android:importantForAutofill="no"
                 android:inputType="text"
                 android:singleLine="true" />

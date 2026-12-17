@@ -9,6 +9,7 @@ final class AppStore {
     private static final String PREFS = "dfmaa_remote_prefs";
     private static final String KEY_URL = "url";
     private static final String KEY_CA_NAME = "ca_name";
+    private static final String KEY_FINGERPRINT = "fingerprint";
     private static final String KEY_TOKEN_ENC = "token_enc";
     private static final String KEY_TASK_KIND = "task_kind";
     private static final String KEY_PLAN = "plan_mode";
@@ -48,6 +49,10 @@ final class AppStore {
         return prefs(context).getString(KEY_CA_NAME, "");
     }
 
+    static String getFingerprint(Context context) {
+        return prefs(context).getString(KEY_FINGERPRINT, "");
+    }
+
     static String getToken(Context context) {
         String encrypted = prefs(context).getString(KEY_TOKEN_ENC, "");
         if (encrypted.isEmpty()) {
@@ -60,10 +65,12 @@ final class AppStore {
         }
     }
 
-    static void saveConnection(Context context, String url, String caName, String tokenOrNull) {
+    static void saveConnection(
+            Context context, String url, String caName, String fingerprint, String tokenOrNull) {
         SharedPreferences.Editor editor = prefs(context).edit();
         editor.putString(KEY_URL, url);
         editor.putString(KEY_CA_NAME, caName);
+        editor.putString(KEY_FINGERPRINT, fingerprint);
         if (tokenOrNull != null) {
             try {
                 editor.putString(KEY_TOKEN_ENC, TokenCrypto.encrypt(context, tokenOrNull));

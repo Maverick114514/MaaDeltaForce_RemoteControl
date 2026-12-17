@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
@@ -726,6 +727,84 @@ class EntrypointTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(code, 1)
+
+
+class EntrypointAutoCertificateTests(unittest.TestCase):
+    def _config(self, tmp: str, **overrides) -> Path:
+        data = {
+            "remote_agent_host": "127.0.0.1",
+            "remote_agent_port": 8765,
+            "remote_agent_tls_cert": "",
+            "remote_agent_tls_key": "",
+        }
+        data.update(overrides)
+        path = Path(tmp) / "user_config.yaml"
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        return path
+
+    def test_main_generates_certificate_and_prints_fingerprint(self):
+        from contextlib import redirect_stdout
+
+        from agent.remote_tls import certificate_fingerprint_file
+
+        class FakeServer:
+            def __init__(self, config, manager, *, token):
+                self.config = config
+                self.port = config.port
+
+            def serve_forever(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = self._config(tmp)
+            state_dir = Path(tmp) / "state"
+            stdout = io.StringIO()
+            env = dict(os.environ)
+            env["DFMAA_AGENT_TOKEN"] = TOKEN
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                remote_agent_module, "RemoteAgentServer", FakeServer
+            ), redirect_stdout(stdout):
+                code = remote_agent_entry.main(
+                    [
+                        "--config",
+                        str(config_path),
+                        "--state-dir",
+                        str(state_dir),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            cert = state_dir / "identity" / "agent.crt"
+            key = state_dir / "identity" / "agent.key"
+            self.assertTrue(cert.is_file())
+            self.assertTrue(key.is_file())
+            self.assertIn(
+                f"TLS 证书指纹（SHA-256）：{certificate_fingerprint_file(cert)}",
+                stdout.getvalue(),
+            )
+
+    def test_main_refuses_partial_custom_certificate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = self._config(tmp, remote_agent_tls_cert="cert.pem")
+            env = dict(os.environ)
+            env["DFMAA_AGENT_TOKEN"] = TOKEN
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                remote_agent_module,
+                "RemoteAgentServer",
+                side_effect=AssertionError("不应创建监听服务"),
+            ):
+                code = remote_agent_entry.main(
+                    [
+                        "--config",
+                        str(config_path),
+                        "--state-dir",
+                        str(Path(tmp) / "state"),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertFalse((Path(tmp) / "state" / "identity").exists())
 
 
 class StartConfirmationTests(unittest.TestCase):
