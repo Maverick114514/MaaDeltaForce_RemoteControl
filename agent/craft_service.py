@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,11 @@ from ruamel.yaml.comments import CommentedSeq
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
-USER_CONFIG_PATH = PROJECT_ROOT / "user_config.yaml"
+USER_CONFIG_PATH = (
+    Path(os.environ["DFMAA_USER_CONFIG"]).expanduser().resolve()
+    if os.environ.get("DFMAA_USER_CONFIG")
+    else PROJECT_ROOT / "user_config.yaml"
+)
 
 DEPARTMENTS = ("tech", "work", "medical", "armor")
 DEPARTMENT_LABELS = {

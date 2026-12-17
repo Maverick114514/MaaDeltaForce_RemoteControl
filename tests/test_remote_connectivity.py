@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import os
+import unittest
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from agent.remote_client import RemoteAgentError
+from gui.remote_connectivity import (
+    RemoteConnectivityResult,
+    RemoteConnectivityWorker,
+    test_remote_connection,
+)
+
+TOKEN = "t" * 32
+SETTINGS = {
+    "run_mode": "remote",
+    "remote_agent_url": "https://agent.example.test:8443",
+    "remote_agent_ca_file": "",
+}
+ENV = {"DFMAA_AGENT_TOKEN": TOKEN}
+
+
+class FakePingClient:
+    def __init__(self, result=None, error=None):
+        self.result = result if result is not None else {
+            "device_name": "MY-HOME-PC",
+            "busy": False,
+            "state": "idle",
+        }
+        self.error = error
+        self.ping_calls = 0
+
+    def ping(self):
+        self.ping_calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class RemoteConnectivityHelperTests(unittest.TestCase):
+    def test_success_reports_device_activity_and_latency(self):
+        client = FakePingClient()
+        captured = {}
+
+        def factory(settings, *, env):
+            captured["settings"] = dict(settings)
+            captured["token"] = env["DFMAA_AGENT_TOKEN"]
+            return client
+
+        result = test_remote_connection(SETTINGS, env=ENV, client_factory=factory)
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.device_name, "MY-HOME-PC")
+        self.assertIs(result.busy, False)
+        self.assertEqual(result.state, "idle")
+        self.assertIn("连接成功：MY-HOME-PC", result.message)
+        self.assertIn("当前空闲", result.message)
+        self.assertIn("ms", result.message)
+        self.assertGreaterEqual(result.latency_ms, 0.0)
+        self.assertEqual(captured["settings"]["remote_agent_url"], SETTINGS["remote_agent_url"])
+        self.assertEqual(captured["token"], TOKEN)
+        self.assertEqual(client.ping_calls, 1)
+
+    def test_success_busy_true_says_task_running(self):
+        client = FakePingClient({"device_name": "PC", "busy": True, "state": "running"})
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertTrue(result.ok)
+        self.assertIs(result.busy, True)
+        self.assertIn("当前有任务运行", result.message)
+
+    def test_success_tolerates_missing_device_fields(self):
+        client = FakePingClient({})
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertTrue(result.ok)
+        self.assertEqual(result.device_name, "远端 Agent")
+        self.assertIsNone(result.busy)
+        self.assertIn("连接成功", result.message)
+
+    def test_unauthorized_is_explained_without_leaking_token(self):
+        client = FakePingClient(
+            error=RemoteAgentError("unauthorized", f"bad token {TOKEN}", status=401)
+        )
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("认证失败", result.message)
+        self.assertIn("DFMAA_AGENT_TOKEN", result.message)
+        self.assertNotIn(TOKEN, result.message)
+        self.assertEqual(result.error_code, "unauthorized")
+
+    def test_forbidden_is_explained(self):
+        client = FakePingClient(error=RemoteAgentError("forbidden", "no", status=403))
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("认证失败", result.message)
+
+    def test_network_error_redacts_token(self):
+        client = FakePingClient(
+            error=RemoteAgentError(
+                "network_error", f"无法连接远端 Agent: {TOKEN} refused"
+            )
+        )
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("连接失败", result.message)
+        self.assertNotIn(TOKEN, result.message)
+        self.assertIn("***", result.message)
+
+    def test_timeout_is_named(self):
+        client = FakePingClient(
+            error=RemoteAgentError("network_error", "无法连接远端 Agent: timed out")
+        )
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("连接超时", result.message)
+
+    def test_certificate_error_is_named(self):
+        client = FakePingClient(
+            error=RemoteAgentError(
+                "network_error",
+                "无法连接远端 Agent: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed",
+            )
+        )
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("TLS/证书校验失败", result.message)
+
+    def test_config_error_does_not_contact_network(self):
+        called = []
+
+        def factory(settings, *, env):
+            called.append(True)
+            raise RemoteAgentError("client_config_error", "未设置环境变量 DFMAA_AGENT_TOKEN")
+
+        result = test_remote_connection(SETTINGS, env={}, client_factory=factory)
+        self.assertFalse(result.ok)
+        self.assertIn("配置错误", result.message)
+        self.assertEqual(result.error_code, "client_config_error")
+
+    def test_invalid_ping_response_is_protocol_error(self):
+        client = FakePingClient(["not", "a", "mapping"])
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("远端响应异常", result.message)
+        self.assertEqual(result.error_code, "protocol_error")
+
+    def test_unexpected_exception_is_contained(self):
+        client = FakePingClient(error=RuntimeError("boom"))
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("boom", result.message)
+
+
+class RemoteConnectivityWorkerTests(unittest.TestCase):
+    def test_worker_emits_result_from_injected_client(self):
+        client = FakePingClient()
+        worker = RemoteConnectivityWorker(
+            SETTINGS,
+            env=ENV,
+            client_factory=lambda settings, *, env: client,
+        )
+        results = []
+        worker.result_ready.connect(results.append)
+
+        worker.run()
+
+        self.assertEqual(len(results), 1)
+        self.assertIsInstance(results[0], RemoteConnectivityResult)
+        self.assertTrue(results[0].ok)
+        self.assertEqual(results[0].device_name, "MY-HOME-PC")
+
+    def test_worker_emits_failure_without_leaking_token(self):
+        client = FakePingClient(
+            error=RemoteAgentError("network_error", f"refused {TOKEN}")
+        )
+        worker = RemoteConnectivityWorker(
+            SETTINGS,
+            env=ENV,
+            client_factory=lambda settings, *, env: client,
+        )
+        results = []
+        worker.result_ready.connect(results.append)
+
+        worker.run()
+
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0].ok)
+        self.assertNotIn(TOKEN, results[0].message)
+
+
+class RemoteConnectivityGuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from PySide6.QtCore import QObject, Signal
+
+        class FakeState(QObject):
+            update_check_finished = Signal()
+            update_check_failed = Signal()
+            settings_updated = Signal()
+
+            def __init__(self):
+                super().__init__()
+                self.is_release_mode = False
+                self.current_version = "test"
+                self.gui_settings = {
+                    "run_mode": "remote",
+                    "remote_agent_url": "https://agent.example.test:8443",
+                    "remote_agent_ca_file": "",
+                    "theme": "dark",
+                    "controller": "auto",
+                    "env": "prod",
+                }
+                self.saved = []
+                self.webhook_tests = []
+
+            def get_user_config(self):
+                return {}
+
+            def save_gui_settings(self, changes):
+                self.saved.append(dict(changes))
+                self.gui_settings.update(changes)
+
+            def save_user_config_fields(self, *args, **kwargs):
+                pass
+
+            def test_webhook(self, url):
+                self.webhook_tests.append(url)
+
+            def check_for_updates(self, manual=False):
+                pass
+
+        self.FakeState = FakeState
+
+        class FakeWorker(QObject):
+            result_ready = Signal(object)
+            finished = Signal()
+            created = []
+
+            def __init__(self, settings, *, parent=None):
+                super().__init__(parent)
+                self.settings = dict(settings)
+                self.started = False
+                self.deleted = False
+                self.__class__.created.append(self)
+
+            def start(self):
+                self.started = True
+
+            def deleteLater(self):
+                self.deleted = True
+
+        FakeWorker.created = []
+        self.FakeWorker = FakeWorker
+        from gui.pages import settings as settings_mod
+
+        self.settings_mod = settings_mod
+        self._worker_original = settings_mod.RemoteConnectivityWorker
+        settings_mod.RemoteConnectivityWorker = FakeWorker
+
+    def tearDown(self):
+        self.settings_mod.RemoteConnectivityWorker = self._worker_original
+        for worker in self.FakeWorker.created:
+            worker.deleteLater()
+        self.app.processEvents()
+
+    def _page(self, run_mode="remote"):
+        state = self.FakeState()
+        state.gui_settings["run_mode"] = run_mode
+        page = self.settings_mod.SettingsPage(state)
+        self.addCleanup(page.deleteLater)
+        return state, page
+
+    def test_button_flushes_settings_starts_worker_and_shows_result(self):
+        state, page = self._page()
+        page.edit_remote_url.setText("https://new.example.test")
+        page.edit_remote_ca.setText("C:/certs/ca.pem")
+
+        page.btn_test_remote.click()
+
+        self.assertEqual(len(self.FakeWorker.created), 1)
+        worker = self.FakeWorker.created[0]
+        self.assertTrue(worker.started)
+        self.assertEqual(worker.settings["run_mode"], "remote")
+        self.assertEqual(worker.settings["remote_agent_url"], "https://new.example.test")
+        self.assertEqual(worker.settings["remote_agent_ca_file"], "C:/certs/ca.pem")
+        self.assertEqual(state.gui_settings["remote_agent_url"], "https://new.example.test")
+        self.assertFalse(page.btn_test_remote.isEnabled())
+        self.assertIn("正在测试", page.lbl_remote_test.text())
+
+        worker.result_ready.emit(
+            RemoteConnectivityResult(
+                ok=True,
+                message="连接成功：MY-HOME-PC（当前空闲），耗时 12 ms",
+                latency_ms=12.0,
+                device_name="MY-HOME-PC",
+                busy=False,
+                state="idle",
+            )
+        )
+        self.assertIn("连接成功：MY-HOME-PC", page.lbl_remote_test.text())
+
+        worker.finished.emit()
+        self.assertTrue(worker.deleted)
+        self.assertTrue(page.btn_test_remote.isEnabled())
+        self.assertIsNone(page._remote_test_worker)
+
+    def test_failure_result_is_displayed(self):
+        _state, page = self._page()
+        page.btn_test_remote.click()
+        worker = self.FakeWorker.created[0]
+
+        worker.result_ready.emit(
+            RemoteConnectivityResult(ok=False, message="连接超时：远端无响应", error_code="network_error")
+        )
+        worker.finished.emit()
+
+        self.assertIn("连接超时", page.lbl_remote_test.text())
+        self.assertTrue(page.btn_test_remote.isEnabled())
+
+    def test_button_disabled_while_testing_and_ignores_second_click(self):
+        _state, page = self._page()
+        page.btn_test_remote.click()
+        page.btn_test_remote.click()
+        self.assertEqual(len(self.FakeWorker.created), 1)
+
+    def test_local_mode_disables_test_button_and_switching_back_enables(self):
+        _state, page = self._page(run_mode="local")
+        self.assertFalse(page.btn_test_remote.isEnabled())
+        self.assertIn("切换到远端模式后", page.lbl_remote_test.text())
+
+        page.combo_run_mode.setCurrentIndex(1)
+        self.assertTrue(page.btn_test_remote.isEnabled())
+        self.assertEqual(page.lbl_remote_test.text(), "尚未测试")
+
+        page.combo_run_mode.setCurrentIndex(0)
+        self.assertFalse(page.btn_test_remote.isEnabled())
+
+    def test_queued_result_update_does_not_enable_button_before_finish(self):
+        _state, page = self._page()
+        page.btn_test_remote.click()
+        worker = self.FakeWorker.created[0]
+
+        worker.result_ready.emit(RemoteConnectivityResult(ok=True, message="连接成功"))
+        self.assertFalse(page.btn_test_remote.isEnabled())
+
+        worker.finished.emit()
+        self.assertTrue(page.btn_test_remote.isEnabled())
+        self.assertEqual(page.lbl_remote_test.text(), "连接成功")
+
+
+if __name__ == "__main__":
+    unittest.main()

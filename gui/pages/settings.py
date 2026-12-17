@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
@@ -19,9 +19,16 @@ from qfluentwidgets import (
     SubtitleLabel,
     SwitchButton,
     TitleLabel,
+    isDarkTheme,
 )
 
 from agent.craft_service import PROJECT_ROOT
+from agent.local_game import (
+    EXPECTED_GAME_EXE_NAME,
+    game_exe_filename_warning,
+    is_running_as_admin,
+)
+from gui.remote_connectivity import RemoteConnectivityResult, RemoteConnectivityWorker
 from gui.state import AppState
 from gui.theme import surface_palette
 
@@ -38,6 +45,7 @@ class SettingsRowCard(CardWidget):
 
         left = QVBoxLayout()
         left.setSpacing(1)
+        self.left_layout = left
         self.title_lbl = StrongBodyLabel(title, self)
         self.desc_lbl = CaptionLabel(desc, self)
         self.desc_lbl.setWordWrap(True)
@@ -105,9 +113,47 @@ class SettingsPage(ScrollArea):
         else:
             self.spin_cdp.hide()
 
+        c_launch = SettingsRowCard(
+            "本地游戏启动器",
+            "本地模式启动/唤醒游戏时使用的官网启动器 .exe；留空则不自动启动，只能接管已运行的游戏窗口",
+            container,
+        )
+        self.edit_local_launcher = LineEdit(c_launch)
+        self.edit_local_launcher.setPlaceholderText(r"C:\path\to\launcher.exe")
+        self.edit_local_launcher.setMinimumWidth(320)
+        self.btn_browse_launcher = PushButton(FluentIcon.FOLDER, "浏览", c_launch)
+        self.lbl_admin_hint = CaptionLabel("", c_launch)
+        self.lbl_admin_hint.setWordWrap(True)
+        c_launch.left_layout.addWidget(self.lbl_admin_hint)
+        self._update_admin_hint()
+        c_launch.add_control(self.edit_local_launcher)
+        c_launch.add_control(self.btn_browse_launcher)
+        grp_auto.addSettingCard(c_launch)
+        self._cards.append(c_launch)
+
+        c_game_exe = SettingsRowCard(
+            "本地游戏可执行文件（必填）",
+            f"本地模式只接管可执行文件路径与此项一致的游戏窗口进程；已知客户端文件名为 {EXPECTED_GAME_EXE_NAME}，"
+            "选择其他文件名只会警告、不会拒绝。只用于校验，不会直接启动游戏",
+            container,
+        )
+        self.edit_local_game_exe = LineEdit(c_game_exe)
+        self.edit_local_game_exe.setPlaceholderText(EXPECTED_GAME_EXE_NAME)
+        self.edit_local_game_exe.setMinimumWidth(320)
+        self.btn_browse_game_exe = PushButton(FluentIcon.FOLDER, "浏览", c_game_exe)
+        self.lbl_game_exe_warn = CaptionLabel("", c_game_exe)
+        self.lbl_game_exe_warn.setWordWrap(True)
+        self.lbl_game_exe_warn.setStyleSheet("color: #d97706;")
+        self.lbl_game_exe_warn.setVisible(False)
+        c_game_exe.left_layout.addWidget(self.lbl_game_exe_warn)
+        c_game_exe.add_control(self.edit_local_game_exe)
+        c_game_exe.add_control(self.btn_browse_game_exe)
+        grp_auto.addSettingCard(c_game_exe)
+        self._cards.append(c_game_exe)
+
         c_auto_exit = SettingsRowCard(
-            "等待期间自动退出云游戏（省时长）",
-            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏省时长，并在完工前 2.5 分钟自动重启收菜",
+            "等待期间自动退出游戏（省时长）",
+            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏或本地游戏，并在完工前 2.5 分钟自动重启收菜；本地模式需要配置启动器和游戏可执行文件路径",
             container,
         )
         self.sw_auto_exit = SwitchButton(c_auto_exit)
@@ -143,6 +189,72 @@ class SettingsPage(ScrollArea):
             self.sw_draw.hide()
 
         layout.addWidget(grp_auto)
+
+        # === Group 1b: Remote Agent ===
+        grp_remote = SettingCardGroup("远端 Agent（指令包）", container)
+
+        c_run_mode = SettingsRowCard(
+            "运行方式",
+            "本地 / 云游戏使用本机控制器；远端 Agent 通过受控指令包让远端电脑执行任务，本机只显示启动结果与错误信息，不显示远端画面或日志",
+            container,
+        )
+        self.combo_run_mode = ComboBox(c_run_mode)
+        self.combo_run_mode.addItems(["本地 / 云游戏（本机运行）", "远端 Agent（指令包）"])
+        self.combo_run_mode.setFixedWidth(230)
+        c_run_mode.add_control(self.combo_run_mode)
+        grp_remote.addSettingCard(c_run_mode)
+        self._cards.append(c_run_mode)
+
+        c_remote_url = SettingsRowCard(
+            "远端 Agent 地址",
+            "例：https://穿透入口 或 http://127.0.0.1:8765；只接受 https，或指向回环地址的 http",
+            container,
+        )
+        self.edit_remote_url = LineEdit(c_remote_url)
+        self.edit_remote_url.setPlaceholderText("https://你的穿透入口 或 http://127.0.0.1:8765")
+        self.edit_remote_url.setMinimumWidth(320)
+        c_remote_url.add_control(self.edit_remote_url)
+        grp_remote.addSettingCard(c_remote_url)
+        self._cards.append(c_remote_url)
+
+        c_remote_ca = SettingsRowCard(
+            "远端 Agent 根证书（可选）",
+            "自签名或内网 CA 的 PEM 证书文件；留空使用系统默认证书校验（仍强制校验主机名）",
+            container,
+        )
+        self.edit_remote_ca = LineEdit(c_remote_ca)
+        self.edit_remote_ca.setPlaceholderText(r"C:\path\to\ca.pem")
+        self.edit_remote_ca.setMinimumWidth(300)
+        self.btn_browse_remote_ca = PushButton(FluentIcon.FOLDER, "浏览", c_remote_ca)
+        c_remote_ca.add_control(self.edit_remote_ca)
+        c_remote_ca.add_control(self.btn_browse_remote_ca)
+        grp_remote.addSettingCard(c_remote_ca)
+        self._cards.append(c_remote_ca)
+
+        c_remote_token = SettingsRowCard(
+            "远端 Agent 令牌",
+            "只从启动 GUI 的环境变量 DFMAA_AGENT_TOKEN 读取（至少 24 个字符），不保存在设置文件，也不在界面显示",
+            container,
+        )
+        c_remote_token.add_control(CaptionLabel("环境变量 DFMAA_AGENT_TOKEN", c_remote_token))
+        grp_remote.addSettingCard(c_remote_token)
+        self._cards.append(c_remote_token)
+
+        c_remote_test = SettingsRowCard(
+            "连通性测试",
+            "向远端 Agent 发送 ping，校验地址、TLS、令牌和 Agent 状态；不会启动任务，也不会修改游戏配置",
+            container,
+        )
+        self.lbl_remote_test = CaptionLabel("尚未测试", c_remote_test)
+        self.lbl_remote_test.setWordWrap(True)
+        self.lbl_remote_test.setMaximumWidth(380)
+        self.btn_test_remote = PushButton(FluentIcon.SYNC, "测试连通性", c_remote_test)
+        c_remote_test.add_control(self.lbl_remote_test)
+        c_remote_test.add_control(self.btn_test_remote)
+        grp_remote.addSettingCard(c_remote_test)
+        self._cards.append(c_remote_test)
+
+        layout.addWidget(grp_remote)
 
         # === Group 2: Stash Alert Notification (Plan A) ===
         grp_notify = SettingCardGroup("满仓告警通知（安全方案 A · 绝不自动售卖）", container)
@@ -216,6 +328,7 @@ class SettingsPage(ScrollArea):
         layout.addStretch(1)
 
         self._loading = False
+        self._remote_test_worker: RemoteConnectivityWorker | None = None
         self._user_cfg_timer = QTimer(self)
         self._user_cfg_timer.setSingleShot(True)
         self._user_cfg_timer.setInterval(400)
@@ -225,6 +338,11 @@ class SettingsPage(ScrollArea):
         self._cdp_timer.setSingleShot(True)
         self._cdp_timer.setInterval(350)
         self._cdp_timer.timeout.connect(self._flush_cdp_port)
+
+        self._remote_timer = QTimer(self)
+        self._remote_timer.setSingleShot(True)
+        self._remote_timer.setInterval(400)
+        self._remote_timer.timeout.connect(self._flush_remote_gui_settings)
 
         self._hint_reset_timer = QTimer(self)
         self._hint_reset_timer.setSingleShot(True)
@@ -255,6 +373,14 @@ class SettingsPage(ScrollArea):
             self.chk_auto_update.setChecked(bool(gs.get("auto_check_update", True)))
             self.combo_mirror.setCurrentIndex(1 if str(gs.get("update_mirror_mode", "auto")) == "direct" else 0)
 
+            self.combo_run_mode.setCurrentIndex(1 if str(gs.get("run_mode", "local")) == "remote" else 0)
+            self.edit_remote_url.setText(str(gs.get("remote_agent_url") or ""))
+            self.edit_remote_ca.setText(str(gs.get("remote_agent_ca_file") or ""))
+            self._update_remote_controls_enabled()
+
+            self.edit_local_launcher.setText(str(ucfg.get("local_launcher_path") or ""))
+            self.edit_local_game_exe.setText(str(ucfg.get("local_game_exe_path") or ""))
+            self._update_game_exe_warning()
             self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
             self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
             self.spin_retry.setValue(int(ucfg.get("stash_full_retry_interval") or 1800))
@@ -267,12 +393,27 @@ class SettingsPage(ScrollArea):
         self.spin_cdp.valueChanged.connect(self._schedule_cdp_save)
         self.sw_draw.checkedChanged.connect(self._on_draw_changed)
 
+        self.edit_local_launcher.textChanged.connect(self._schedule_user_cfg_save)
+        self.edit_local_launcher.editingFinished.connect(self._flush_user_config)
+        self.btn_browse_launcher.clicked.connect(self._browse_local_launcher)
+        self.edit_local_game_exe.textChanged.connect(self._schedule_user_cfg_save)
+        self.edit_local_game_exe.textChanged.connect(self._update_game_exe_warning)
+        self.edit_local_game_exe.editingFinished.connect(self._flush_user_config)
+        self.btn_browse_game_exe.clicked.connect(self._browse_local_game_exe)
         self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
         self.spin_keepalive.valueChanged.connect(self._schedule_user_cfg_save)
         self.spin_retry.valueChanged.connect(self._schedule_user_cfg_save)
         self.edit_webhook.textChanged.connect(self._schedule_user_cfg_save)
         self.edit_webhook.editingFinished.connect(self._flush_user_config)
         self.btn_test_wh.clicked.connect(lambda: self.state.test_webhook(self.edit_webhook.text()))
+
+        self.combo_run_mode.currentIndexChanged.connect(self._on_run_mode_selected)
+        self.edit_remote_url.textChanged.connect(self._schedule_remote_save)
+        self.edit_remote_url.editingFinished.connect(self._flush_remote_gui_settings)
+        self.edit_remote_ca.textChanged.connect(self._schedule_remote_save)
+        self.edit_remote_ca.editingFinished.connect(self._flush_remote_gui_settings)
+        self.btn_browse_remote_ca.clicked.connect(self._browse_remote_ca)
+        self.btn_test_remote.clicked.connect(self._test_remote_connection)
 
         self.combo_theme.currentIndexChanged.connect(self._on_theme_selected)
         self.combo_close_action.currentIndexChanged.connect(self._on_close_action_selected)
@@ -319,6 +460,113 @@ class SettingsPage(ScrollArea):
             return
         self._cdp_timer.start()
 
+    def _update_remote_controls_enabled(self) -> None:
+        remote = self.combo_run_mode.currentIndex() == 1
+        self.edit_remote_url.setEnabled(remote)
+        self.edit_remote_ca.setEnabled(remote)
+        self.btn_browse_remote_ca.setEnabled(remote)
+        self.btn_test_remote.setEnabled(remote and self._remote_test_worker is None)
+        if not remote:
+            if self._remote_test_worker is None:
+                self.lbl_remote_test.setText("切换到远端模式后可测试连通性")
+                self.lbl_remote_test.setStyleSheet("")
+        elif self.lbl_remote_test.text().startswith("切换到远端模式后"):
+            self.lbl_remote_test.setText("尚未测试")
+
+    def _on_run_mode_selected(self, idx: int) -> None:
+        if self._loading:
+            return
+        mode = "remote" if idx == 1 else "local"
+        self.state.save_gui_settings({"run_mode": mode})
+        self._update_remote_controls_enabled()
+        self._mark_saved()
+
+    def _schedule_remote_save(self, *_args) -> None:
+        if self._loading:
+            return
+        self._remote_timer.start()
+
+    def _flush_remote_gui_settings(self) -> None:
+        if self._loading:
+            return
+        self._remote_timer.stop()
+        self.state.save_gui_settings(
+            {
+                "remote_agent_url": self.edit_remote_url.text().strip(),
+                "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
+            }
+        )
+        self._mark_saved()
+
+    def _test_remote_connection(self) -> None:
+        if self._remote_test_worker is not None:
+            return
+        self._flush_remote_gui_settings()
+        settings = dict(self.state.gui_settings)
+        settings.update(
+            {
+                "run_mode": "remote",
+                "remote_agent_url": self.edit_remote_url.text().strip(),
+                "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
+            }
+        )
+        worker = RemoteConnectivityWorker(settings, parent=self)
+        worker.result_ready.connect(self._on_remote_test_result)
+        worker.finished.connect(self._on_remote_test_finished)
+        self._remote_test_worker = worker
+        self.btn_test_remote.setEnabled(False)
+        self.lbl_remote_test.setText("正在测试远端连通性…")
+        self.lbl_remote_test.setStyleSheet("")
+        worker.start()
+
+    def _on_remote_test_result(self, result: object) -> None:
+        if isinstance(result, RemoteConnectivityResult):
+            ok = result.ok
+            text = result.message
+        else:
+            ok = False
+            text = "测试返回了无效结果"
+        self.lbl_remote_test.setText(text)
+        if ok:
+            color = "#34D399" if isDarkTheme() else "#047857"
+        else:
+            color = "#F87171" if isDarkTheme() else "#B91C1C"
+        self.lbl_remote_test.setStyleSheet(f"color: {color}; font-weight: 600;")
+
+    def _on_remote_test_finished(self) -> None:
+        worker = self._remote_test_worker
+        self._remote_test_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self._update_remote_controls_enabled()
+
+    def shutdown_connectivity_test(self) -> None:
+        """应用退出前等待进行中的 ping 结束，避免销毁运行中的 QThread。"""
+        worker = self._remote_test_worker
+        if worker is None:
+            return
+        self._remote_test_worker = None
+        if worker.isRunning():
+            worker.wait(11000)
+        worker.deleteLater()
+
+    def _browse_remote_ca(self) -> None:
+        current = self.edit_remote_ca.text().strip()
+        start_dir = str(PROJECT_ROOT)
+        if current:
+            parent = os.path.dirname(current)
+            if parent and os.path.isdir(parent):
+                start_dir = parent
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择远端 Agent 根证书",
+            start_dir,
+            "证书文件 (*.pem *.crt *.cer);;所有文件 (*)",
+        )
+        if path:
+            self.edit_remote_ca.setText(os.path.normpath(path))
+            self._flush_remote_gui_settings()
+
     def _flush_cdp_port(self) -> None:
         if self._loading:
             return
@@ -336,6 +584,58 @@ class SettingsPage(ScrollArea):
             return
         self._user_cfg_timer.start()
 
+    def _browse_local_launcher(self) -> None:
+        current = self.edit_local_launcher.text().strip()
+        start_dir = str(PROJECT_ROOT)
+        if current:
+            parent = os.path.dirname(current)
+            if parent and os.path.isdir(parent):
+                start_dir = parent
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择本地游戏启动器",
+            start_dir,
+            "可执行文件 (*.exe);;所有文件 (*)",
+        )
+        if path:
+            self.edit_local_launcher.setText(os.path.normpath(path))
+            self._flush_user_config()
+
+    def _browse_local_game_exe(self) -> None:
+        current = self.edit_local_game_exe.text().strip()
+        start_dir = str(PROJECT_ROOT)
+        if current:
+            parent = os.path.dirname(current)
+            if parent and os.path.isdir(parent):
+                start_dir = parent
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择本地游戏可执行文件",
+            start_dir,
+            "可执行文件 (*.exe);;所有文件 (*)",
+        )
+        if path:
+            self.edit_local_game_exe.setText(os.path.normpath(path))
+            self._flush_user_config()
+
+    def _update_game_exe_warning(self) -> None:
+        warning = game_exe_filename_warning(self.edit_local_game_exe.text())
+        self.lbl_game_exe_warn.setText(warning or "")
+        self.lbl_game_exe_warn.setVisible(bool(warning))
+
+    def _update_admin_hint(self) -> None:
+        if is_running_as_admin():
+            self.lbl_admin_hint.setText(
+                "当前已以管理员身份运行：本地模式启动启动器时不会额外弹出 UAC。"
+            )
+            self.lbl_admin_hint.setStyleSheet("color: #16a34a;")
+        else:
+            self.lbl_admin_hint.setText(
+                "本地模式推荐以管理员身份运行 DFMAA（当前未以管理员运行）："
+                "启动器需要管理员权限时 Windows 会弹出 UAC；取消将无法启动。"
+            )
+            self.lbl_admin_hint.setStyleSheet("color: #d97706;")
+
     def _flush_user_config(self) -> None:
         if self._loading:
             return
@@ -346,6 +646,8 @@ class SettingsPage(ScrollArea):
                 "cloud_keepalive_interval": int(self.spin_keepalive.value()),
                 "stash_full_retry_interval": int(self.spin_retry.value()),
                 "notify_webhook_url": self.edit_webhook.text().strip(),
+                "local_launcher_path": self.edit_local_launcher.text().strip(),
+                "local_game_exe_path": self.edit_local_game_exe.text().strip(),
             }
         )
         self._mark_saved()

@@ -36,8 +36,11 @@ from agent.profit_service import (
     load_persisted_excludes,
     sync_plan_to_user_config,
 )
+from agent.local_game import executable_paths_match
+from agent.remote_protocol import build_start_payload
 from agent.updater import UpdateInfo, check_for_updates, get_current_version
 from gui.log_formatter import LogEntry, format_log_entry
+from gui.remote_task import RemoteTaskWorker, create_remote_client, format_remote_status
 from launch_cloud_shell import (
     WEBVIEW2_DOWNLOAD_URL,
     detect_dead_local_system_proxy,
@@ -105,6 +108,9 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "update_mirror_mode": "auto",  # auto | direct | custom
     "update_mirror_url": "",
     "onboarding_completed": False,
+    "run_mode": "local",  # local | remote
+    "remote_agent_url": "",
+    "remote_agent_ca_file": "",
 }
 
 
@@ -264,10 +270,12 @@ class _BITMAPINFO(ctypes.Structure):
     ]
 
 
-def _find_preview_hwnd(env_name: str, controller: str) -> int:
+def _find_preview_hwnd(env_name: str, controller: str, game_exe_path: str = "") -> int:
     """使用 Win32 EnumWindows 极速定位当前目标云游戏/本地客户端窗口句柄。"""
     user32 = ctypes.windll.user32
     if controller == "native":
+        if not str(game_exe_path).strip():
+            return 0
         cls_pat = re.compile(r"^UnrealWindow$")
         title_pat = re.compile(r"三角洲行动")
     else:
@@ -286,6 +294,14 @@ def _find_preview_hwnd(env_name: str, controller: str) -> int:
         user32.GetClassNameW(hwnd, cls_buf, 256)
         user32.GetWindowTextW(hwnd, title_buf, 512)
         if cls_pat.search(cls_buf.value) and title_pat.search(title_buf.value):
+            if controller == "native":
+                from agent.win32_process import get_process_identity
+
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(pid))
+                identity = get_process_identity(int(pid.value))
+                if identity is None or not executable_paths_match(identity[1], game_exe_path):
+                    return True
             found = int(hwnd)
             return False
         return True
@@ -366,14 +382,22 @@ class FastPreviewWorker(QThread):
     frame_ready = Signal(object)  # QImage
     failed = Signal(str)
 
-    def __init__(self, env_name: str, controller: str, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        env_name: str,
+        controller: str,
+        parent: QObject | None = None,
+        *,
+        game_exe_path: str = "",
+    ) -> None:
         super().__init__(parent)
         self.env_name = env_name
         self.controller = controller
+        self.game_exe_path = game_exe_path
 
     def run(self) -> None:
         try:
-            hwnd = _find_preview_hwnd(self.env_name, self.controller)
+            hwnd = _find_preview_hwnd(self.env_name, self.controller, self.game_exe_path)
             if not hwnd:
                 self.failed.emit("未检测到目标窗口")
                 return
@@ -508,6 +532,8 @@ class AppState(QObject):
     log_received = Signal(str)
     log_entry_received = Signal(object)  # LogEntry
     task_state_changed = Signal(bool, str)  # running, task_label
+    remote_status_changed = Signal(str)
+    remote_receipts_changed = Signal()
     benches_updated = Signal()
     profit_plan_updated = Signal(dict)
     excludes_updated = Signal(dict)
@@ -525,6 +551,7 @@ class AppState(QObject):
         self.current_version: str = get_current_version()
         self.latest_update_info: UpdateInfo | None = None
         self._update_checking: bool = False
+        self._run_mode_was_unknown: bool = False
         self.static_cfg = load_static_config()
         self.gui_settings = self._load_gui_settings()
         self.profit_plan: dict[str, Any] = load_cached_profit_plan() or {}
@@ -533,6 +560,11 @@ class AppState(QObject):
         self.benches: dict[str, BenchState] = {dep: BenchState(dep=dep) for dep in DEPARTMENTS}
 
         self._runner_proc: QProcess | None = None
+        self._remote_worker: RemoteTaskWorker | None = None
+        self._remote_client: Any = None
+        self._remote_job_id: str = ""
+        self._remote_status_text: str = ""
+        self.remote_receipts: list[str] = []
         self._current_task_label: str = ""
         self._stdout_buf: bytes = b""
         self._last_capture_mtime: float = 0.0
@@ -549,6 +581,9 @@ class AppState(QObject):
 
         self._load_bench_state()
         self.log_received.connect(self._on_raw_log_received)
+        if self._run_mode_was_unknown:
+            self._run_mode_was_unknown = False
+            self.log_received.emit("[GUI] ⚠️ 未知的运行方式，已按本地模式处理")
 
         # 1 秒心跳：驱动制造倒计时递减 + 监听截图/满仓告警文件更新
         self._tick_timer = QTimer(self)
@@ -574,6 +609,9 @@ class AppState(QObject):
                     merged.update(data)
             except Exception:
                 pass
+        if merged.get("run_mode") not in ("local", "remote"):
+            merged["run_mode"] = "local"
+            self._run_mode_was_unknown = True
         if self.is_release_mode:
             merged["env"] = "prod"
             merged["save_draw"] = False
@@ -582,7 +620,13 @@ class AppState(QObject):
         return merged
 
     def save_gui_settings(self, updates: dict[str, Any]) -> None:
+        updates = dict(updates)
+        if "run_mode" in updates and updates.get("run_mode") not in ("local", "remote"):
+            updates["run_mode"] = "local"
+            self.log_received.emit("[GUI] ⚠️ 未知的运行方式，已按本地模式处理")
         self.gui_settings.update(updates)
+        if self.gui_settings.get("run_mode") not in ("local", "remote"):
+            self.gui_settings["run_mode"] = "local"
         if self.is_release_mode:
             self.gui_settings["env"] = "prod"
             self.gui_settings["save_draw"] = False
@@ -743,7 +787,7 @@ class AppState(QObject):
         self._sync_preview_timer()
 
     def _sync_preview_timer(self) -> None:
-        enabled = bool(self.gui_settings.get("preview_auto_refresh", False))
+        enabled = bool(self.gui_settings.get("preview_auto_refresh", False)) and self._run_mode() != "remote"
         interval_ms = normalize_preview_interval_ms(self.gui_settings)
         self._preview_timer.setInterval(interval_ms)
         if enabled and self._window_visible:
@@ -760,12 +804,17 @@ class AppState(QObject):
 
     def capture_preview_frame(self) -> None:
         """极速内存抓帧，专为自动刷新预览设计（支持 1/3 秒实时刷新，不写盘、不启子进程）。"""
+        if self._run_mode() == "remote":
+            return
         if self._capture_in_flight:
             return
         self._capture_in_flight = True
         env = str(self.gui_settings.get("env", "prod"))
         ctrl = str(self.gui_settings.get("controller", "auto"))
-        worker = FastPreviewWorker(env, ctrl, parent=self)
+        game_exe_path = ""
+        if ctrl == "native":
+            game_exe_path = str(load_user_config().get("local_game_exe_path") or "").strip()
+        worker = FastPreviewWorker(env, ctrl, parent=self, game_exe_path=game_exe_path)
         self._track_worker(worker)
 
         def on_frame(img: QImage) -> None:
@@ -780,6 +829,11 @@ class AppState(QObject):
         worker.start()
 
     def capture_now(self, *, silent: bool = False) -> None:
+        if self._run_mode() == "remote":
+            if not silent:
+                self.log_received.emit("[GUI] 远端模式不显示本机截图预览")
+                self.toast_requested.emit("info", "远端模式", "远端模式：不显示本机截图预览")
+            return
         if self._capture_in_flight:
             return
         self._capture_in_flight = True
@@ -822,9 +876,28 @@ class AppState(QObject):
 
     # ---------- MaaFramework 任务进程控制 ----------
 
+    def _run_mode(self) -> str:
+        return "remote" if self.gui_settings.get("run_mode") == "remote" else "local"
+
     @property
     def is_running(self) -> bool:
-        return self._runner_proc is not None and self._runner_proc.state() != QProcess.ProcessState.NotRunning
+        local_running = (
+            self._runner_proc is not None
+            and self._runner_proc.state() != QProcess.ProcessState.NotRunning
+        )
+        return local_running or self._remote_worker is not None
+
+    def _compose_remote_status(self) -> str:
+        return self._remote_status_text
+
+    def _set_remote_status(self, text: str) -> None:
+        self._remote_status_text = text
+        self.remote_status_changed.emit(text)
+        visible = str(text or "").strip()
+        if visible:
+            self.remote_receipts.append(f"[{datetime.now().strftime('%H:%M:%S')}] {visible}")
+            del self.remote_receipts[:-100]
+            self.remote_receipts_changed.emit()
 
     def start_maa_task(self, task_name: str, task_label: str, *, dry_run: bool = False) -> None:
         if self.is_running:
@@ -832,9 +905,13 @@ class AppState(QObject):
             return
 
         env_name = str(self.gui_settings.get("env", "prod"))
+        level = str(self.gui_settings.get("profit_level", "all"))
+        if self._run_mode() == "remote":
+            self._start_remote_task(task_name, task_label, env_name, level, dry_run)
+            return
+
         ctrl = str(self.gui_settings.get("controller", "auto"))
         cdp_port = int(self.gui_settings.get("cdp_port", 9229))
-        level = str(self.gui_settings.get("profit_level", "all"))
         save_draw = bool(self.gui_settings.get("save_draw", False))
         ucfg = self.get_user_config()
         keepalive = int(ucfg.get("cloud_keepalive_interval") or 180)
@@ -889,7 +966,112 @@ class AppState(QObject):
         self.task_state_changed.emit(True, task_label)
         proc.start(_resolve_python_exe(), args)
 
+    def _start_remote_task(
+        self,
+        task_name: str,
+        task_label: str,
+        env_name: str,
+        level: str,
+        dry_run: bool,
+    ) -> None:
+        try:
+            client = create_remote_client(self.gui_settings)
+            payload = build_start_payload(
+                self.get_user_config(),
+                task=task_name,
+                env=env_name,
+                level=level,
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            message = str(getattr(exc, "message", "") or str(exc)).strip() or exc.__class__.__name__
+            text = format_remote_status("failed", message)
+            self._set_remote_status(text)
+            self.log_received.emit(f"[GUI] ❌ {text}")
+            self.toast_requested.emit("error", "远端启动失败", message)
+            return
+
+        worker = RemoteTaskWorker(client, payload, parent=self)
+        worker.start_succeeded.connect(self._on_remote_start_succeeded)
+        worker.start_failed.connect(self._on_remote_start_failed)
+
+        self._remote_worker = worker
+        self._remote_client = client
+        self._remote_job_id = ""
+        self._current_task_label = task_label
+        self._cloud_sleeping_until = ""
+        self._set_remote_status(format_remote_status("connecting"))
+        if self.is_release_mode:
+            self.log_received.emit(f"═══ 启动远端任务 [{task_label}] ═══")
+        else:
+            self.log_received.emit(f"═══ 启动远端任务 [{task_label}] ({env_name.upper()} / {task_name}) ═══")
+        self.task_state_changed.emit(True, "远端：" + task_label)
+        worker.start()
+
+    def _clear_remote_refs(self) -> None:
+        self._remote_worker = None
+        self._remote_client = None
+
+    def _on_remote_start_succeeded(self, job_id: str, _status: Any) -> None:
+        label = self._current_task_label
+        self._clear_remote_refs()
+        self._remote_job_id = ""
+        self._current_task_label = ""
+        self._cloud_sleeping_until = ""
+        text = format_remote_status("started")
+        self._set_remote_status(text)
+        self.log_received.emit(f"[GUI] ✅ {text}（job_id={job_id}）")
+        self.task_state_changed.emit(False, "")
+        self.toast_requested.emit(
+            "success", "远端启动成功", f"{label or '任务'} 已在远端开始运行"
+        )
+
+    def _on_remote_start_failed(self, message: str) -> None:
+        label = self._current_task_label
+        msg = str(message or "").strip() or "未知错误"
+        self._clear_remote_refs()
+        self._remote_job_id = ""
+        self._current_task_label = ""
+        self._cloud_sleeping_until = ""
+        text = format_remote_status("failed", msg)
+        self._set_remote_status(text)
+        self.log_received.emit(f"[GUI] ❌ {text}")
+        self.task_state_changed.emit(False, "")
+        self.toast_requested.emit("error", f"远端启动失败：{label or '任务'}", msg)
+
+    def cancel_remote_monitoring(self) -> None:
+        """关闭 GUI/取消等待时只结束本地启动确认线程，绝不向远端发送 stop_job。"""
+        worker = self._remote_worker
+        had_remote = worker is not None
+        if worker is not None:
+            try:
+                worker.cancel_monitoring()
+            except Exception:
+                pass
+            try:
+                is_running = getattr(worker, "isRunning", None)
+                if callable(is_running) and is_running():
+                    wait = getattr(worker, "wait", None)
+                    if callable(wait):
+                        wait(3000)
+            except Exception:
+                pass
+        self._clear_remote_refs()
+        self._remote_job_id = ""
+        if had_remote and self._runner_proc is None:
+            self._remote_status_text = ""
+            self._current_task_label = ""
+            self._cloud_sleeping_until = ""
+            self.remote_status_changed.emit("")
+            self.task_state_changed.emit(False, "")
+
     def stop_maa_task(self) -> None:
+        if self._remote_worker is not None:
+            self.cancel_remote_monitoring()
+            text = "已取消等待远端启动结果；远端任务可能仍在运行，如需停止请使用 remote_ctl.py stop"
+            self._set_remote_status(text)
+            self.log_received.emit(f"[GUI] ⚠️ {text}")
+            return
         if not self.is_running or self._runner_proc is None:
             return
         self.log_received.emit("[GUI] 正在停止当前任务...")
@@ -1131,6 +1313,8 @@ class AppState(QObject):
     # ---------- 定时器与文件监听 ----------
 
     def _on_second_tick(self) -> None:
+        if self._run_mode() == "remote":
+            return
         now = time.time()
         changed = False
         completed_now = False
@@ -1165,6 +1349,9 @@ class AppState(QObject):
         return dev_p if dev_p.is_file() else prod_p
 
     def _poll_files(self, *, force: bool) -> None:
+        # 远端模式下不读取或刷新任何本机收益/工作台/告警/截图缓存。
+        if self._run_mode() == "remote":
+            return
         # 1. 最新截图
         cap = self._latest_capture_path()
         if cap.is_file():

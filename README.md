@@ -125,6 +125,186 @@
 
 ---
 
+## 🖥️ 本地模式启动与退出
+
+本地模式（`--controller native` / 设置页选择「本地游戏客户端」）可以接管已经运行的游戏窗口，也可以在任务开始、到点唤醒时自动启动游戏。它不会假设游戏客户端支持 CLI，而是运行你配置的**游戏启动器**（例如官网下载的启动器 `.exe`），由启动器负责登录态、更新与反作弊；游戏窗口出现后再绑定 `UnrealWindow`（标题含「三角洲行动」）。
+
+### 配置
+
+```yaml
+# user_config.yaml
+local_game_exe_path: "C:/path/to/DeltaForceClient-Win64-Shipping.exe"  # 必填：只校验游戏进程，不会直接启动它
+local_launcher_path: "C:/Program Files/DF/launcher.exe"           # 留空 = 不自动启动，只接管已运行窗口
+local_launch_timeout_seconds: 180                                 # 等待启动器/游戏的超时
+local_exit_timeout_seconds: 30                                    # Alt+F4 后等待进程退出的超时
+local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
+local_launcher_login_texts: ["登录已失效", "登录失效", "重新登录", "登录", "扫码登录", "扫码", "请登录", "账号登录", "QQ登录", "微信登录"]
+local_exit_confirm_texts: ["确认退出"]
+```
+
+设置页「自动化与控制器 → 本地游戏启动器 / 本地游戏可执行文件」可分别选择 `.exe` 并自动保存到 `user_config.yaml`。`local_game_exe_path` 必须指向三角洲客户端主程序；本地模式在接管窗口、绑定控制器、退出和重新唤醒前，都会核对窗口所属进程的实际可执行文件路径。未配置或路径不匹配时不会接管该窗口。已知客户端主程序文件名为 `DeltaForceClient-Win64-Shipping.exe`；若配置的可执行文件名不是它，只打印警告（设置页也会显示警告），仍按该路径严格校验进程，不会仅因文件名不同而拒绝。
+
+> **权限提示**：本地模式推荐直接以管理员身份运行 DFMAA（GUI 或 `maa_runner.py`）。三角洲启动器依赖管理员权限，DFMAA 已提权时启动启动器不会再弹 UAC；DFMAA 未提权时 Windows 会在每次启动启动器时弹出 UAC，取消则启动失败。设置页的「本地游戏启动器」卡片会显示当前是否已以管理员身份运行。
+
+### 流程
+
+1. **初始启动**：已有唯一且可执行文件路径与 `local_game_exe_path` 一致的游戏窗口则直接接管；没有匹配的游戏时启动启动器（已有启动器窗口则复用，不重复拉起），在启动器窗口上 OCR 查找唯一的 `local_launcher_start_texts` 文案并点击一次，然后等待可执行文件路径匹配的游戏窗口出现。
+2. **长等待退游**：无人值守循环中距下次收菜 ≥ `cloud_exit_min_wait` 且开启「等待期间自动退出游戏」时，把游戏窗口切到前台，校验 `GetForegroundWindow` 为该窗口后用 `SendInput` 发送 Alt+F4（等价手动 Alt+F4）；出现唯一 `local_exit_confirm_texts` 文案时点击确认。不会使用 `TerminateProcess`/`taskkill`，超时则报告失败并保持游戏在线。
+3. **到点唤醒**：休眠到下次收菜前 `cloud_wake_lead_seconds` 时重新执行启动流程，游戏窗口出现并重新绑定后继续原任务。
+4. **停止任务**：休眠中收到停止信号不会重新拉起游戏；运行中停止只停止 Maa 任务，不会强制关闭游戏。安全验证异常会请求退出并停止任务，需要人工完成验证。
+5. **与原有任务接轨**：在设置页选择「本地游戏客户端」后，总览中的「启动任务 / 进入黑区 / 开始循环」等原有任务入口保持不变，由 runner 先完成本地启动/接管，再把原生游戏窗口绑定给原有 MAA Pipeline、收益方案和制造循环；长等待退游、到点唤醒、安全验证退游沿用原请求协议。总览里的「启动云游戏外壳」「退出云游戏」属于云游戏外壳专属流程，本地模式下会禁用，不应在本地模式使用。
+
+### 限制
+
+- 启动器的账号登录、更新提示、渠道选择、游戏安全验证等弹窗**不会自动处理**；遇到无法识别的弹窗时请在启动器/游戏内手动完成，或调整 `local_launcher_start_texts`。
+- 启动器处于登录界面时（OCR 识别到 `local_launcher_login_texts` 中的关键词，默认包含“登录”/“扫码”），本地启动会在等待开始按钮的超时后停止，区分提示“需要登录”或“登录已失效”，不会盲目点击或继续重试；完成登录后再次启动任务即可。旧配置的关键词列表没有“登录”时会自动补上，不要求手动更新配置。
+- 本地模式不会绕过 Windows UAC：未以管理员身份运行 DFMAA 时，启动需要管理员的启动器会由系统弹出 UAC 确认；代理程序无法也不应自动点击安全桌面。若要避免每次启动都确认 UAC，请以管理员身份运行 DFMAA。
+- OCR 仅在启动器上查找明确的开始文案；多个命中时不会猜测点击。
+- 本地模式只记录可执行文件路径与 `local_game_exe_path` 匹配的游戏窗口所属进程的 PID、创建时间、可执行文件路径和窗口句柄；不追踪启动器父子进程关系，也不结束启动器、反作弊服务或其他进程。
+- 必须配置 `local_game_exe_path`；未配置或窗口所属进程路径不匹配时会明确报错，不会猜测接管。文件名不是 `DeltaForceClient-Win64-Shipping.exe` 只会警告、不会直接拒绝。若同时配置了 `local_launcher_path`，启动器拉起游戏后也必须出现匹配 `local_game_exe_path` 的窗口才会绑定。
+- 若 `local_launcher_path` 留空或使用 `--no-auto-launch`，本地模式只接管已运行且通过可执行文件校验的游戏，等待期间保持在线（不会发送云游戏保活 hover）。
+- 使用 `--no-auto-exit` 可禁用长等待自动退游。
+
+---
+
+## 🌐 远端 Agent（指令包）
+
+当游戏运行在家里另一台 Windows 电脑上时，不需要截取远程桌面画面，也不需要在本项目里实现 NAT 穿透：远端运行一个常驻的 **Agent**，本地 GUI 或 `remote_ctl.py` 通过加密隧道（例如 SSH 端口转发、Tailscale 等组网工具）把受控的 JSON 指令包发给它。Agent 只接受白名单任务参数，并在远端启动 `maa_runner.py --controller native`，由远端 runner 负责启动器 OCR、游戏窗口绑定、Alt+F4 退游与到点唤醒。
+
+```text
+本地 GUI / remote_ctl.py
+        │  HTTPS（或经 SSH/Tailscale 隧道转发的回环 HTTP）
+        ▼
+远端 remote_agent.py（指令包鉴权 + 任务快照 + 日志/状态回执）
+        ▼
+远端 maa_runner.py --controller native
+        ▼
+远端启动器（OCR 点击开始）→ 三角洲行动游戏窗口
+```
+
+- **桌面会话要求**：Agent 必须运行在远端**已登录并解锁的交互式桌面会话**中，不能作为 Windows 服务运行；否则启动器/游戏无法出现在可交互桌面上。
+- **远端启动器配置**：远端 `user_config.yaml` 必须配置 `local_game_exe_path`（游戏客户端主程序路径，用于校验进程）以及 `local_launcher_path`，Agent 才能启动游戏；启动器留空时只能接管远端已经运行且通过可执行文件校验的游戏窗口。`local_*` 是机器相关配置，不在任务配置快照里，由远端自己的 `user_config.yaml` 提供。游戏启动、退出、唤醒只由远端 runner 完成，Agent 只管理本次 runner 子进程。
+- **不传屏幕**：任务运行期间不传屏幕、不做远程桌面控制、不回传远端 `benches/`、`profit_plan` 等文件。首版不包含“远程桌面软件窗口截图”模式。
+- **版本一致**：`config.yaml` 是随代码发布的物品目录，不随指令包发送；本地与远端需使用同一版本的代码与配置目录。
+
+### 1. 启动远端 Agent
+
+在远端仓库根目录设置令牌（**至少 24 个字符**）后启动：
+
+```powershell
+# PowerShell
+$env:DFMAA_AGENT_TOKEN = "请替换为至少24字符的随机令牌"
+.\.venv\Scripts\python.exe remote_agent.py
+# 可选：指定配置文件与任务快照目录
+# .\.venv\Scripts\python.exe remote_agent.py --config .\user_config.yaml --state-dir .\debug\remote_agent
+```
+
+```bash
+# bash
+export DFMAA_AGENT_TOKEN='请替换为至少24字符的随机令牌'
+.venv/bin/python remote_agent.py
+```
+
+- 令牌只从环境变量 `DFMAA_AGENT_TOKEN` 读取，不写入 `user_config.yaml`、命令行参数、日志或响应。缺失或短于 24 个字符时 Agent 拒绝启动。
+- 监听设置位于远端 `user_config.yaml`：
+
+```yaml
+remote_agent_host: "127.0.0.1"   # 默认只监听回环地址
+remote_agent_port: 8765
+remote_agent_tls_cert: ""        # 非回环监听必须同时配置证书与私钥
+remote_agent_tls_key: ""
+```
+
+- 非回环监听必须同时配置 `remote_agent_tls_cert` 与 `remote_agent_tls_key`，否则拒绝启动；**没有加密隧道时不要把 Agent 端口直接暴露到公网**。推荐保持回环监听，用 SSH 隧道或 Tailscale 等提供加密入口：
+
+```bash
+# SSH 本地端口转发：在本机执行，之后本地访问 http://127.0.0.1:8765
+ssh -N -L 8765:127.0.0.1:8765 user@remote-host
+```
+
+使用 Tailscale 时，可通过 `tailscale serve` 以 HTTPS 暴露仅自己 tailnet 可访问的入口，或使用 Tailscale SSH 建立隧道（参考 [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve) 与 [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh)）。经隧道访问时，本地 `--url` 填隧道后的地址，而不是远端内网 IP。
+
+### 2. 使用 `remote_ctl.py` 控制
+
+令牌同样通过环境变量提供，`--url` 必填，全局选项写在子命令之前：
+
+```powershell
+$env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
+
+# 检查连通性
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 ping
+
+# 下发任务（默认读取仓库根目录 user_config.yaml，可用 --config 指定）
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 start `
+    --task BlackSiteCraftLoopEntry --env prod --level all --loop `
+    --request-id my-task-001
+
+# 查看状态、日志与停止
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 status
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 logs --tail 200
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 stop
+```
+
+- 其他常用参数：`--token-env` 指定保存令牌的环境变量名（默认 `DFMAA_AGENT_TOKEN`）；`--ca-file` 指定自签名证书的 CA 文件；`--timeout` 请求超时秒数（默认 10）。`start` 还接受 `--no-auto-exit`、`--no-auto-launch`、`--dry-run`、`--profit` 等白名单开关，完整列表见 `remote_ctl.py --help`。
+- **幂等重试**：`start` 会在发送前把最终 `request_id` 输出到 stderr。网络超时等不确定失败时，使用同一编号重试不会重复启动任务：
+
+```powershell
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 start --request-id my-task-001
+```
+
+- `stop` 只请求停止**本次 runner 子进程**（先发送 CTRL_BREAK_EVENT，等待 15 秒仍未退出才对本次子进程执行 terminate），不会按进程名结束游戏、启动器或反作弊服务，也不等于关闭游戏或退出登录。长等待期间的退游/唤醒仍沿用远端 `user_config.yaml` 中的本地模式配置。
+
+### 3. 本地任务配置如何下发
+
+`remote_ctl.py start` 默认读取**本地**仓库根目录的 `user_config.yaml`（`--config` 可覆盖路径；该路径本身不会进入指令包），只提取以下 10 个任务配置键作为 `task_config`：
+
+```yaml
+tech:
+work:
+medical:
+armor:
+auto_exit_cloud_on_wait:
+cloud_exit_min_wait:
+cloud_wake_lead_seconds:
+cloud_keepalive_interval:
+stash_full_retry_interval:
+notify_webhook_url:
+```
+
+指令包同时携带 `config_version: 1`；任务入口、环境、等级和布尔运行选项来自 CLI 参数。远端收到后：
+
+1. 严格校验任务配置的键集合、类型与范围；
+2. 用请求里的 `task_config` 覆盖远端**基础配置**中的同名键，保留远端自己的 `local_*`、`remote_agent_*` 等机器相关配置；
+3. 写入本次任务独立的快照 `debug/remote_agent/jobs/<job_id>/user_config.yaml`，并通过环境变量 `DFMAA_USER_CONFIG` 交给 runner；
+4. 不修改远端的基础 `user_config.yaml`，也不把结果回写本地；`config.yaml` 不发送也不合并。
+
+因此队列变化只影响本次任务快照。`status`/`logs` 不返回快照内容；需要清理历史快照时，停止 Agent 后删除 `debug/remote_agent/jobs` 即可。
+
+### 4. 本地 GUI 使用远端 Agent
+
+在仪表盘「特勤处自动化控制台」点击 **远端 agent** 按钮，可打开远端配置与启动弹窗：弹窗内可填写 Agent URL、CA 文件（可选）和令牌，测试连通性，选择任务类型/规划模式/运行环境/收益档位，修改全部任务配置项（四个制造队列、等待时自动退游、退游阈值、唤醒提前量、保活间隔、满仓复检间隔、Webhook），点击「启动远端任务」下发。URL/CA 与任务配置会保存到本机，令牌只应用到当前进程环境变量；输入框旁的「随机生成」会生成 43 位 URL 安全随机令牌并填入，需在远端 Agent 机器上设置同一个 `DFMAA_AGENT_TOKEN`。也可在 GUI 设置页的「远端 Agent」分组中修改运行方式、URL 与 CA。启动 GUI 的同一终端需先设置 `DFMAA_AGENT_TOKEN`：
+
+```powershell
+$env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
+.\.venv\Scripts\python.exe gui_app.py
+```
+
+- 远端模式下，任务按钮会下发同一份任务配置快照。GUI 的远端回执只回答两件事：**启动失败时的错误**，以及**任务是否已成功开始运行**（“远端正在连接…”“远端已成功开始运行”“远端启动失败：…”）。“成功开始”以远端 runner 真正进入任务循环为准：runner 须先完成本地启动器/窗口绑定并打印启动标记 `[DFMAA] STARTED`，Agent 才能在回执中标记 `started`；仅进程创建成功不算成功。令牌只从环境变量读取，不写入 `gui_settings.json`、磁盘或日志。
+- GUI 不显示远端日志、任务进度或最终结果，也不持续轮询。确认成功开始后本机恢复空闲；需要查看日志/状态或停止任务，请使用 `remote_ctl.py --url ... logs`、`status`、`stop`（`remote_ctl.py ... start` 启动时也会返回 `job_id`）。若远端仍在运行，GUI 再次启动会收到远端的“忙碌”错误。Agent 的 `get_status` 响应新增 `started` 布尔值（`job.started` 同步），供脚本判断真实启动。
+- 在远端模式下点击“测试连通性”仍会向 `/v1/commands` 发送 `ping`，显示设备名、忙闲、耗时或具体错误，不会启动任务。
+- 弹窗底部的「远端回执」与主页面的「远端执行结果」卡片显示最近 100 条启动回执（带时间戳）：包括启动成功、启动失败错误，以及取消等待、超时等提示。结果卡片始终显示在首页；全局停止任务后，已发出的启动请求仍可能继续，需用 `remote_ctl.py stop` 处理。
+- 等待启动确认期间点击停止或关闭 GUI，只会取消本机的等待并结束界面上的运行指示，**不会撤回已发出的启动请求**；远端任务可能随后成功开始或报错。远端成功回执之后，关闭 GUI 也不影响远端任务。
+- 认证失败、协议错误或远端明确返回失败时显示“远端启动失败：…”，并恢复界面空闲。启动等待默认 300 秒超时，超时同样按启动失败显示；远端可能仍在启动，需用 `remote_ctl.py status/logs` 确认。
+- 远端模式不使用本机的 `controller`、`cdp_port` 与屏幕预览，也不读取或回传远端收益/工作台文件；仪表盘不显示本机截图预览，并禁用本机云游戏外壳、退出云游戏与刷新本机截图按钮。切回“本地 / 云游戏”后恢复原有本机流程。
+### 5. 安全与边界
+
+- 没有加密隧道时不要把 `remote_agent_port` 暴露到公网；非回环监听必须启用 TLS。客户端拒绝非回环明文 HTTP。
+- Agent 只允许启动白名单任务入口，不接受任意命令、可执行路径、脚本、控制器类型或额外 runner 参数。
+- 运行中同一时间只接受一个任务；不同的 `request_id` 在忙碌时返回冲突，不启动第二个 runner。
+- 远程桌面软件窗口模式、多设备批量管理、服务器主动推送与离线队列不在本计划范围内。
+
+---
+
 ## ⚠️ 免责声明与风险提示
 
 > [!Note]
@@ -174,6 +354,8 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ├── gui_app.py                  # Windows 11 Fluent GUI 主入口
 ├── maa_runner.py               # MaaFramework 命令行任务运行器
 ├── launch_cloud_shell.py       # WebView2 云游戏外壳启动器（支持 prod/dev 隔离）
+├── remote_agent.py             # 远端 Agent 入口（受控指令包服务）
+├── remote_ctl.py               # 远端 Agent 控制 CLI
 ├── capture_screen.py           # 后台截图与 PP-OCRv6 坐标诊断工具
 ├── cdp_controller.py           # CDP 远程调试控制器（dev 环境使用）
 ├── fetch_crafting_profits.py   # moligod.com 特勤处实时行情拉取模块
