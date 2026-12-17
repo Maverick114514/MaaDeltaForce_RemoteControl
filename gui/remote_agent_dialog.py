@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from typing import Any
 
 from PySide6.QtCore import Qt
@@ -49,6 +50,11 @@ PLAN_MODE_LABELS = ["联机最高时薪（实时行情）", "静态队列（user
 ENV_LABELS = ["prod（生产后台）", "dev（调试 CDP 9229）"]
 LEVEL_VALUES = ["all", "1", "2", "3"]
 LEVEL_LABELS = ["全部", "档位 1", "档位 2", "档位 3"]
+
+
+def generate_remote_token() -> str:
+    """生成 URL 安全的 256 位随机令牌（43 个字符），满足远端令牌长度要求。"""
+    return secrets.token_urlsafe(32)
 
 
 def format_queue_text(entries: Any) -> str:
@@ -168,10 +174,14 @@ class RemoteAgentDialog(MessageBoxBase):
         token_layout.setSpacing(6)
         self.edit_token = PasswordLineEdit(token_box)
         self.edit_token.setPlaceholderText("输入 DFMAA_AGENT_TOKEN（至少 24 位）")
-        self.edit_token.setFixedWidth(240)
+        self.edit_token.setFixedWidth(210)
+        self.btn_generate_token = PushButton(FluentIcon.SYNC, "随机生成", token_box)
+        self.btn_generate_token.setToolTip("生成 43 位随机令牌并填入输入框")
+        self.btn_generate_token.clicked.connect(self._generate_token_clicked)
         self.btn_apply_token = PushButton("应用令牌", token_box)
         self.btn_apply_token.clicked.connect(lambda: self._apply_token_clicked())
         token_layout.addWidget(self.edit_token)
+        token_layout.addWidget(self.btn_generate_token)
         token_layout.addWidget(self.btn_apply_token)
         form.addWidget(
             self._row(
@@ -386,6 +396,13 @@ class RemoteAgentDialog(MessageBoxBase):
         self._refresh_token_status()
         self._set_notice("令牌已应用到当前进程环境变量（不会写入配置文件或日志）。")
         return True
+
+    def _generate_token_clicked(self) -> None:
+        self.edit_token.setText(generate_remote_token())
+        self._set_notice(
+            "已生成随机令牌并填入输入框。点击「应用令牌」或「启动远端任务」后生效；"
+            "还需在远端 Agent 机器上设置同一个 DFMAA_AGENT_TOKEN。"
+        )
 
     def _apply_token_clicked(self) -> None:
         raw = self.edit_token.text().strip()

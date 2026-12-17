@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -215,6 +216,29 @@ class RemoteAgentDialogTests(unittest.TestCase):
             self.assertNotIn(TOKEN, dialog.notice_lbl.text())
             self.assertEqual(self.state.saved_gui, [])
             self.assertEqual(self.state.saved_user, [])
+
+    def test_generate_token_button_fills_random_token_without_persisting(self):
+        from gui.remote_agent_dialog import generate_remote_token
+
+        dialog = self._dialog()
+        first = generate_remote_token()
+        second = generate_remote_token()
+        self.assertGreaterEqual(len(first), 24)
+        self.assertNotEqual(first, second)
+        self.assertTrue(re.fullmatch(r"[A-Za-z0-9_-]+", first))
+        env = {k: v for k, v in os.environ.items() if k != "DFMAA_AGENT_TOKEN"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            dialog.btn_generate_token.click()
+            filled = dialog.edit_token.text()
+            self.assertGreaterEqual(len(filled), 24)
+            self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
+            self.assertIn("已生成随机令牌", dialog.notice_lbl.text())
+            self.assertNotIn(filled, dialog.notice_lbl.text())
+            self.assertNotIn(filled, dialog.token_status_lbl.text())
+            dialog.btn_generate_token.click()
+            self.assertNotEqual(dialog.edit_token.text(), filled)
+        self.assertEqual(self.state.saved_gui, [])
+        self.assertEqual(self.state.saved_user, [])
 
     def test_get_user_config_does_not_expose_receipts_or_token(self):
         dialog = self._dialog()
