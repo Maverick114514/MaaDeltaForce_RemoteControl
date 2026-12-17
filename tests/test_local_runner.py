@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import gc
 import unittest
+import weakref
 from unittest.mock import Mock
 
 from agent.local_game import LocalGameError, LocalWaitOutcome, handle_local_wait
-from maa_runner import plan_lifecycle
+from maa_runner import _rebuild_local_binding, plan_lifecycle
 
 
 class HandleLocalWaitTests(unittest.TestCase):
@@ -102,6 +104,38 @@ class HandleLocalWaitTests(unittest.TestCase):
                 lambda: False,
                 sleep_fn=Mock(),
             )
+
+
+class RebuildLocalBindingTests(unittest.TestCase):
+    def test_rebuild_local_binding_releases_previous_objects_before_connect(self) -> None:
+        class FakeTasker:
+            pass
+
+        old_tasker = FakeTasker()
+        old_controller = FakeTasker()
+        previous_refs = [old_tasker, old_controller]
+        old_refs = [weakref.ref(old_tasker), weakref.ref(old_controller)]
+        del old_tasker, old_controller
+
+        created_tasker = FakeTasker()
+        connected_controller = FakeTasker()
+
+        def connect(tasker_arg):
+            gc.collect()
+            self.assertIs(tasker_arg, created_tasker)
+            self.assertIsNone(old_refs[0]())
+            self.assertIsNone(old_refs[1]())
+            return connected_controller
+
+        tasker_obj, controller_obj = _rebuild_local_binding(
+            previous_refs,
+            connect=connect,
+            create_tasker=lambda: created_tasker,
+        )
+
+        self.assertIs(tasker_obj, created_tasker)
+        self.assertIs(controller_obj, connected_controller)
+        self.assertEqual(previous_refs, [])
 
 
 class PlanLifecycleTests(unittest.TestCase):

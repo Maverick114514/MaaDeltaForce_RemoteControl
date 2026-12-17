@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from agent.local_game import (
+    DEFAULT_LAUNCHER_LOGIN_KEYWORDS,
     EXPECTED_GAME_EXE_NAME,
     LocalGameConfig,
     LocalGameError,
@@ -20,6 +21,7 @@ from agent.local_game import (
     executable_paths_match,
     game_exe_filename_warning,
     is_running_as_admin,
+    launcher_login_prompt,
 )
 
 
@@ -195,6 +197,18 @@ class LocalGameTests(unittest.TestCase):
         self.assertIsNone(default.game_exe_path)
         self.assertEqual(default.launch_timeout_sec, 180.0)
         self.assertEqual(default.launcher_start_labels, ("启动游戏", "开始游戏", "进入游戏"))
+        self.assertIn("登录", default.launcher_login_keywords)
+        legacy = LocalGameConfig.from_user_config(
+            {"local_launcher_login_texts": ["登录已失效", "扫码登录"]}
+        )
+        self.assertIn("登录", legacy.launcher_login_keywords)
+
+    def test_launcher_login_prompt_distinguishes_required_and_expired(self) -> None:
+        self.assertIn("需要登录", launcher_login_prompt([make_hit("登录")]))
+        self.assertNotIn("已失效", launcher_login_prompt([make_hit("登录")]))
+        self.assertIn("登录已失效", launcher_login_prompt([make_hit("请重新登录")]))
+        self.assertIn("已停止本地启动", launcher_login_prompt([make_hit("登录")]))
+        self.assertIn("登录", DEFAULT_LAUNCHER_LOGIN_KEYWORDS)
 
     def test_game_exe_path_is_required_for_local_session(self) -> None:
         backend = Mock(spec=Win32Backend)
@@ -417,6 +431,27 @@ class LocalGameTests(unittest.TestCase):
         self.assertIn("登录已失效", str(ctx.exception))
         backend.click_hit.assert_not_called()
         locator.locate_containing.assert_called_once_with(501, config.launcher_login_keywords)
+
+    def test_ensure_running_prompts_plain_login_required(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = []
+        backend.find_launcher_window.return_value = 501
+        backend.ensure_foreground.return_value = True
+        locator = Mock(spec=TextLocator)
+        locator.locate.return_value = []
+        locator.locate_containing.return_value = [make_hit("登录")]
+        config = LocalGameConfig(
+            launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
+            launch_timeout_sec=0.0,
+        )
+        session = self._session(backend=backend, locator=locator, config=config)
+
+        with self.assertRaises(LocalGameError) as ctx:
+            session.ensure_running()
+        self.assertIn("需要登录", str(ctx.exception))
+        self.assertNotIn("已失效", str(ctx.exception))
+        backend.click_hit.assert_not_called()
 
     def test_ensure_running_ambiguous_start_label_raises_without_click(self) -> None:
         backend = Mock(spec=Win32Backend)

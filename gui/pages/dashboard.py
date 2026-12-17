@@ -507,15 +507,22 @@ class DashboardPage(ScrollArea):
             return run_mode() == "remote"
         return str(self.state.gui_settings.get("run_mode", "local")) == "remote"
 
+    def _is_native_local_mode(self) -> bool:
+        return (
+            not self._is_remote_mode()
+            and str(self.state.gui_settings.get("controller", "auto")) == "native"
+        )
+
     def _apply_remote_mode_ui(self) -> None:
         remote = self._is_remote_mode()
+        native_local = self._is_native_local_mode()
         self.remote_status_lbl.setVisible(remote)
         self.remote_connection_lbl.setVisible(remote)
         self.chk_auto_preview.setEnabled(not remote)
         self.btn_pv_refresh.setEnabled(not remote)
         self.btn_snap.setEnabled(not remote)
-        self.btn_shell.setEnabled(not remote and not self.state.is_running)
-        self.btn_exit_cloud.setEnabled(not remote and not self.state.is_running)
+        self.btn_shell.setEnabled(not remote and not native_local and not self.state.is_running)
+        self.btn_exit_cloud.setEnabled(not remote and not native_local and not self.state.is_running)
         if remote:
             self.combo_preview_interval.setEnabled(False)
             self._clear_preview_for_remote()
@@ -610,10 +617,12 @@ class DashboardPage(ScrollArea):
         self.btn_exit_cloud.setEnabled(not running)
         self.btn_stop.setEnabled(running)
 
-        if self._is_remote_mode():
-            # 远端模式只保留远端指令入口；不使用本机外壳、本机退出云游戏或本机截图。
+        if self._is_remote_mode() or self._is_native_local_mode():
+            # 远端模式与本机原生模式都不使用云游戏外壳/云游戏退出；
+            # 远端模式额外禁用本机截图预览。
             self.btn_shell.setEnabled(False)
             self.btn_exit_cloud.setEnabled(False)
+        if self._is_remote_mode():
             self.btn_snap.setEnabled(False)
         if running:
             self.run_badge.setText(f"● 运行中 · {label}")
@@ -692,6 +701,8 @@ class DashboardPage(ScrollArea):
         super().showEvent(event)
         if self._is_remote_mode():
             return
+        if self._is_native_local_mode():
+            self._apply_remote_mode_ui()
         if self._last_pixmap is not None:
             QTimer.singleShot(50, lambda: self._render_pixmap(self._last_pixmap, self.preview_meta.text()))
         elif self._last_pixmap_path:

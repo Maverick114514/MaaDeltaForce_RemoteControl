@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+import gc
 import json
 import re
 import signal
@@ -93,6 +94,25 @@ def plan_lifecycle(
         runner_handles_lifecycle=runner_handles,
         allow_wait_exit=runner_handles and not no_auto_exit,
     )
+
+
+def _rebuild_local_binding(
+    previous_refs: list[Any],
+    *,
+    connect: Callable[[Any], Any],
+    create_tasker: Callable[[], Any] | None = None,
+) -> tuple[Any, Any]:
+    """本地重新绑定时先释放旧 Tasker/Controller，再连接新窗口。
+
+    同一进程内旧 Win32 控制器仍持有 DXGI Desktop Duplication 时，
+    新控制器连接可能报 DuplicateOutput。旧游戏窗口退出后先清空旧引用
+    并触发回收，再创建新的 Tasker 和控制器。
+    """
+    previous_refs.clear()
+    gc.collect()
+    tasker_factory = create_tasker or Tasker
+    tasker_obj = tasker_factory()
+    return tasker_obj, connect(tasker_obj)
 
 
 def install_stop_signal_handlers(on_stop: Callable[[], None]) -> None:
@@ -639,9 +659,17 @@ def main() -> int:
             print(
                 f"[Runner][{args.env.upper()}] 本地等待结束（{outcome.value}），正在重新绑定游戏窗口..."
             )
+            job = None
+            detail = None
+            previous_refs = [tasker, controller]
+            tasker = None
+            controller = None
             try:
-                controller = _connect_and_bind(tasker)
-            except LocalGameError as exc:
+                tasker, controller = _rebuild_local_binding(
+                    previous_refs,
+                    connect=lambda tasker_obj: _connect_and_bind(tasker_obj),
+                )
+            except Exception as exc:
                 print(f"[Runner] ❌ 重新绑定本地游戏窗口失败: {exc}")
                 return 1
             consecutive_rebinds = 0

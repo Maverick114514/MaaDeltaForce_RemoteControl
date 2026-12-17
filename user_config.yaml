@@ -36,7 +36,7 @@ local_launch_timeout_seconds: 180
 local_exit_timeout_seconds: 30
 local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
 # 启动器 OCR 到这些关键词时，会停止本地启动并提示用户重新登录（不会自动输入账号）
-local_launcher_login_texts: ["登录已失效", "登录失效", "重新登录", "扫码登录", "请登录", "账号登录", "QQ登录", "微信登录"]
+local_launcher_login_texts: ["登录已失效", "登录失效", "重新登录", "登录", "扫码登录", "扫码", "请登录", "账号登录", "QQ登录", "微信登录"]
 local_exit_confirm_texts: ["确认退出"]
 
 # 远端 Agent（指令包）监听设置

@@ -21,6 +21,20 @@ SW_SHOWNORMAL = 1
 EXPECTED_GAME_EXE_NAME = "DeltaForceClient-Win64-Shipping.exe"
 # 启动器窗口切到前台后，等待“开始游戏”按钮出现的最长时间。
 LAUNCHER_START_BUTTON_TIMEOUT_SEC = 15.0
+# 登录界面可能只写“登录”或“扫码登录”，无需等到登录态失效才提示。
+DEFAULT_LAUNCHER_LOGIN_KEYWORDS = (
+    "登录已失效",
+    "登录失效",
+    "重新登录",
+    "登录",
+    "扫码登录",
+    "扫码",
+    "请登录",
+    "账号登录",
+    "QQ登录",
+    "微信登录",
+)
+LAUNCHER_LOGIN_EXPIRED_MARKERS = ("失效", "过期", "重新登录")
 
 
 def normalize_executable_path(path: str | Path) -> str:
@@ -72,6 +86,28 @@ def executable_paths_match(actual: str | Path, expected: str | Path) -> bool:
         return False
 
 
+def launcher_login_prompt(hits: Sequence[Any]) -> str:
+    """区分“登录已失效”和普通“需要登录”，给用户明确的处理提示。"""
+    texts = [
+        str(getattr(hit, "text", "") or "").strip()
+        for hit in hits or ()
+        if str(getattr(hit, "text", "") or "").strip()
+    ]
+    if not texts:
+        return "启动器需要登录；已停止本地启动，请完成登录后重新启动任务"
+    combined = " ".join(texts)
+    label = texts[0]
+    if any(marker in combined for marker in LAUNCHER_LOGIN_EXPIRED_MARKERS):
+        return (
+            f"启动器登录已失效（识别到「{label}」）；已停止本地启动，"
+            "请先完成登录后重新启动任务"
+        )
+    return (
+        f"启动器需要登录（识别到「{label}」）；已停止本地启动，"
+        "请完成登录后重新启动任务"
+    )
+
+
 @dataclass(frozen=True)
 class LocalGameConfig:
     launcher_path: Path | None = None
@@ -80,16 +116,7 @@ class LocalGameConfig:
     exit_timeout_sec: float = 30.0
     exit_confirm_delay_sec: float = 3.0
     launcher_start_labels: tuple[str, ...] = ("启动游戏", "开始游戏", "进入游戏")
-    launcher_login_keywords: tuple[str, ...] = (
-        "登录已失效",
-        "登录失效",
-        "重新登录",
-        "扫码登录",
-        "请登录",
-        "账号登录",
-        "QQ登录",
-        "微信登录",
-    )
+    launcher_login_keywords: tuple[str, ...] = DEFAULT_LAUNCHER_LOGIN_KEYWORDS
     exit_confirm_labels: tuple[str, ...] = ("确认退出",)
     poll_interval_sec: float = 0.5
 
@@ -135,6 +162,12 @@ class LocalGameConfig:
         game_exe_path = (
             Path(raw_game_exe.strip()).expanduser() if raw_game_exe.strip() else None
         )
+        login_keywords = _labels(
+            "local_launcher_login_texts", DEFAULT_LAUNCHER_LOGIN_KEYWORDS
+        )
+        if "登录" not in login_keywords:
+            # 旧版配置的关键词列表可能没有裸“登录”；只要启动器出现登录字样就应提示用户。
+            login_keywords = (*login_keywords, "登录")
         return cls(
             launcher_path=launcher_path,
             game_exe_path=game_exe_path,
@@ -144,19 +177,7 @@ class LocalGameConfig:
             launcher_start_labels=_labels(
                 "local_launcher_start_texts", ("启动游戏", "开始游戏", "进入游戏")
             ),
-            launcher_login_keywords=_labels(
-                "local_launcher_login_texts",
-                (
-                    "登录已失效",
-                    "登录失效",
-                    "重新登录",
-                    "扫码登录",
-                    "请登录",
-                    "账号登录",
-                    "QQ登录",
-                    "微信登录",
-                ),
-            ),
+            launcher_login_keywords=login_keywords,
             exit_confirm_labels=_labels("local_exit_confirm_texts", ("确认退出",)),
             poll_interval_sec=_number("local_poll_interval_seconds", 0.5, minimum=0.01),
         )
@@ -747,11 +768,7 @@ class LocalGameSession:
                             launcher_hwnd, self.config.launcher_login_keywords
                         )
                         if login_hits:
-                            raise LocalGameError(
-                                "启动器登录已失效（识别到"
-                                f"「{login_hits[0].text}」）；测试已停止，"
-                                "请先完成登录后重新启动任务"
-                            )
+                            raise LocalGameError(launcher_login_prompt(login_hits))
                         raise LocalGameError(
                             f"等待启动器开始按钮超时（{LAUNCHER_START_BUTTON_TIMEOUT_SEC:g} 秒）；"
                             "请确认启动器已完成登录/更新并停留在主界面后重新启动任务"
