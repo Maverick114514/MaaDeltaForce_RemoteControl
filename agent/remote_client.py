@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import json
+import socket
+import ssl
+import urllib.error
+import urllib.request
+import uuid
+from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
+
+from agent.remote_protocol import PROTOCOL_VERSION, RemoteProtocolError
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_ORIGINAL_URLOPEN = urllib.request.urlopen
+urlopen: Callable[..., Any] = _ORIGINAL_URLOPEN
+_MAX_ERROR_MESSAGE = 300
+
+
+class RemoteAgentError(RuntimeError):
+    code: str
+    message: str
+    status: int | None
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        status: int | None = None,
+        *,
+        request_id: str | None = None,
+    ) -> None:
+        self.code = str(code)
+        self.message = str(message) or self.code
+        self.status = status
+        self.request_id = request_id
+        text = f"{self.code}: {self.message}"
+        if request_id:
+            text += f" [request_id={request_id}]"
+        super().__init__(text)
+
+
+def _truncate(value: str, limit: int = _MAX_ERROR_MESSAGE) -> str:
+    text = str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _error_from_body(obj: Any, default_code: str, default_message: str) -> tuple[str, str]:
+    code = default_code
+    message = default_message
+    if isinstance(obj, Mapping):
+        error = obj.get("error")
+        if isinstance(error, Mapping):
+            raw_code = error.get("code")
+            raw_message = error.get("message")
+            if isinstance(raw_code, str) and raw_code:
+                code = raw_code
+            if isinstance(raw_message, str) and raw_message:
+                message = raw_message
+    return code, _truncate(message)
+
+
+class RemoteAgentClient:
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        ca_file: str | None = None,
+        timeout: float = 10.0,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        if not isinstance(token, str) or not token:
+            raise ValueError("token 必须是非空字符串")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("缺少远端 Agent URL")
+        if ca_file and ssl_context is not None:
+            raise ValueError("ca_file 与 ssl_context 不能同时传入")
+        parts = urlsplit(base_url.strip())
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError("远端 Agent URL 只支持 http/https")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("远端 Agent URL 不能包含用户名或密码")
+        if parts.query or parts.fragment:
+            raise ValueError("远端 Agent URL 不能包含查询参数或片段")
+        try:
+            _ = parts.port
+        except ValueError:
+            raise ValueError("远端 Agent URL 端口无效") from None
+        host = (parts.hostname or "").lower()
+        if not host:
+            raise ValueError("远端 Agent URL 缺少主机名")
+        if scheme == "http" and host not in _LOOPBACK_HOSTS:
+            raise ValueError("非回环地址必须使用 https://")
+
+        if ssl_context is not None:
+            if not isinstance(ssl_context, ssl.SSLContext):
+                raise ValueError("ssl_context 必须是 SSLContext")
+            if (
+                ssl_context.verify_mode == ssl.CERT_NONE
+                or not ssl_context.check_hostname
+            ):
+                raise ValueError("ssl_context 必须校验证书和主机名，禁止 CERT_NONE")
+            resolved_context: ssl.SSLContext | None = ssl_context
+        elif ca_file:
+            resolved_context = ssl.create_default_context(cafile=ca_file)
+        else:
+            resolved_context = None
+
+        self.base_url = base_url.strip()
+        self._token = token
+        self._ca_file = ca_file
+        self._timeout = float(timeout)
+        self._ssl_context = resolved_context
+        self._scheme = scheme
+        self._endpoint = self.base_url.rstrip("/") + "/v1/commands"
+
+    def __repr__(self) -> str:
+        return f"RemoteAgentClient(base_url={self.base_url!r})"
+
+    def _open(self, request: urllib.request.Request) -> Any:
+        opener = urlopen
+        if opener is _ORIGINAL_URLOPEN:
+            opener = urllib.request.urlopen
+        if self._ssl_context is not None and self._scheme == "https":
+            return opener(
+                request,
+                timeout=self._timeout,
+                context=self._ssl_context,
+            )
+        return opener(request, timeout=self._timeout)
+
+    def _post(
+        self,
+        command: str,
+        payload: Mapping[str, Any],
+        *,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        rid = request_id if request_id is not None else str(uuid.uuid4())
+        envelope = {
+            "version": PROTOCOL_VERSION,
+            "request_id": rid,
+            "command": command,
+            "payload": dict(payload),
+        }
+        data = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            self._endpoint,
+            data=data,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self._token}",
+            },
+            method="POST",
+        )
+        try:
+            response = self._open(request)
+        except urllib.error.HTTPError as exc:
+            status = int(getattr(exc, "code", 0) or 0)
+            raw = b""
+            try:
+                raw = exc.read()
+            except Exception:
+                raw = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            body: Any = None
+            if raw:
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    body = None
+            code, message = _error_from_body(
+                body, f"http_{status}" if status else "http_error", f"远端 Agent 返回 HTTP {status}"
+            )
+            raise RemoteAgentError(code, message, status=status or None, request_id=rid) from None
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RemoteAgentError(
+                "network_error",
+                _truncate(f"无法连接远端 Agent: {reason}"),
+                request_id=rid,
+            ) from None
+
+        try:
+            status = getattr(response, "status", None)
+            if not isinstance(status, int):
+                getcode = getattr(response, "getcode", None)
+                status = getcode() if callable(getcode) else 200
+            if not isinstance(status, int):
+                status = 200
+            try:
+                raw = response.read()
+            except (TimeoutError, socket.timeout, OSError) as exc:
+                raise RemoteAgentError(
+                    "network_error",
+                    _truncate(f"读取远端 Agent 响应失败: {exc}"),
+                    status=status,
+                    request_id=rid,
+                ) from None
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        try:
+            obj = json.loads(bytes(raw).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+            if not 200 <= status < 300:
+                raise RemoteAgentError(
+                    f"http_{status}",
+                    f"远端 Agent 返回 HTTP {status}",
+                    status=status,
+                    request_id=rid,
+                ) from None
+            raise RemoteAgentError(
+                "protocol_error",
+                "远端 Agent 响应不是合法的 JSON",
+                status=status,
+                request_id=rid,
+            ) from None
+
+        ok = obj.get("ok") if isinstance(obj, dict) else None
+        if not isinstance(obj, dict) or not isinstance(ok, bool):
+            if not 200 <= status < 300:
+                code, message = _error_from_body(obj, f"http_{status}", f"远端 Agent 返回 HTTP {status}")
+                raise RemoteAgentError(code, message, status=status, request_id=rid)
+            raise RemoteAgentError(
+                "protocol_error",
+                "远端 Agent 响应缺少合法的 ok 字段",
+                status=status,
+                request_id=rid,
+            )
+        if not 200 <= status < 300 or not ok:
+            code, message = _error_from_body(
+                obj,
+                "remote_failed" if 200 <= status < 300 else f"http_{status}",
+                "远端 Agent 返回失败" if 200 <= status < 300 else f"远端 Agent 返回 HTTP {status}",
+            )
+            raise RemoteAgentError(code, message, status=status, request_id=rid) from None
+        result = obj.get("result")
+        if not isinstance(result, dict):
+            raise RemoteAgentError(
+                "protocol_error",
+                "远端 Agent 响应缺少 result 对象",
+                status=status,
+                request_id=rid,
+            )
+        return result
+
+    def ping(self) -> dict[str, Any]:
+        return self._post("ping", {})
+
+    def start_job(
+        self, payload: Mapping[str, Any], *, request_id: str | None = None
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("start_job payload 必须是对象")
+        return self._post("start_job", payload, request_id=request_id)
+
+    def get_status(self) -> dict[str, Any]:
+        return self._post("get_status", {})
+
+    def get_logs(
+        self, tail: int = 200, *, since_seq: int | None = None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"tail": int(tail)}
+        if since_seq is not None:
+            payload["since_seq"] = int(since_seq)
+        return self._post("get_logs", payload)
+
+    def stop_job(self) -> dict[str, Any]:
+        return self._post("stop_job", {})
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _bad_page(message: str) -> None:
+    raise RemoteProtocolError("protocol_error", message)
+
+
+class RemoteLogCursor:
+    job_id: str | None
+    next_seq: int | None
+    truncated: bool
+    logs_available: bool
+
+    _REQUIRED_KEYS = frozenset(
+        {"job_id", "lines", "next_seq", "truncated", "logs_available"}
+    )
+    _LINE_KEYS = frozenset({"seq", "text"})
+
+    def __init__(self, job_id: str | None = None) -> None:
+        if job_id is not None and (not isinstance(job_id, str) or not job_id):
+            raise ValueError("job_id 必须是非空字符串或 None")
+        self.job_id = job_id
+        self.next_seq = None
+        self.truncated = False
+        self.logs_available = True
+        self._max_seq: int | None = None
+
+    def consume(self, page: Mapping[str, Any]) -> list[str]:
+        if not isinstance(page, Mapping):
+            _bad_page("日志分页必须是对象")
+        if set(page.keys()) != self._REQUIRED_KEYS:
+            _bad_page("日志分页字段不完整或包含未知字段")
+        job_id = page.get("job_id")
+        if job_id is not None and (not isinstance(job_id, str) or not job_id):
+            _bad_page("日志分页 job_id 必须是字符串或 None")
+        next_seq = page.get("next_seq")
+        if not _is_int(next_seq) or next_seq < 0:
+            _bad_page("日志分页 next_seq 必须是非负整数")
+        truncated = page.get("truncated")
+        if not isinstance(truncated, bool):
+            _bad_page("日志分页 truncated 必须是布尔值")
+        logs_available = page.get("logs_available")
+        if not isinstance(logs_available, bool):
+            _bad_page("日志分页 logs_available 必须是布尔值")
+        lines = page.get("lines")
+        if not isinstance(lines, list):
+            _bad_page("日志分页 lines 必须是列表")
+        parsed: list[tuple[int, str]] = []
+        for item in lines:
+            if not isinstance(item, Mapping) or set(item.keys()) != self._LINE_KEYS:
+                _bad_page("日志行必须是仅含 seq/text 的对象")
+            seq = item.get("seq")
+            text = item.get("text")
+            if not _is_int(seq) or seq < 1:
+                _bad_page("日志行 seq 必须是正整数")
+            if not isinstance(text, str):
+                _bad_page("日志行 text 必须是字符串")
+            parsed.append((seq, text))
+
+        if self.job_id != job_id:
+            self.job_id = job_id
+            self.next_seq = None
+            self.truncated = False
+            self.logs_available = True
+            self._max_seq = None
+
+        self.truncated = truncated
+        if not logs_available:
+            self.logs_available = False
+            return []
+        self.logs_available = True
+
+        fresh: list[str] = []
+        for seq, text in parsed:
+            if self._max_seq is None or seq > self._max_seq:
+                self._max_seq = seq
+                fresh.append(text)
+
+        if fresh:
+            self.next_seq = next_seq
+        elif self.next_seq is None:
+            self.next_seq = next_seq
+        return fresh
