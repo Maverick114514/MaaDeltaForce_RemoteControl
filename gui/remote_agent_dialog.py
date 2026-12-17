@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import socket
 from pathlib import Path
 from typing import Any
 
@@ -39,15 +38,13 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
-from agent.remote_auth import CredentialStore
-from agent.remote_client import RemoteAgentClient, generate_pair_code
+from agent.remote_client import RemoteAgentClient
 from agent.remote_protocol import DEFAULT_TASK_CONFIG, validate_task_config
 from agent.remote_tls import normalize_fingerprint
 from gui.remote_connectivity import (
     RemoteConnectivityResult,
     RemoteConnectivityWorker,
     RemoteFingerprintWorker,
-    RemotePairWorker,
 )
 from gui.theme import ACCENT_COLOR, badge_stylesheet, surface_palette
 
@@ -74,7 +71,7 @@ ENV_LABELS = ["prod（生产后台）", "dev（调试 CDP 9229）"]
 LEVEL_VALUES = ["all", "1", "2", "3"]
 LEVEL_LABELS = ["全部", "档位 1", "档位 2", "档位 3"]
 NAV_ITEMS = [
-    ("连接设置", "地址 · 证书 · 指纹 · 首次配对"),
+    ("连接设置", "地址 · 证书 · 指纹 · 令牌"),
     ("任务选项", "类型 · 规划 · 环境 · 档位"),
     ("自动化", "退游 · 保活 · 通知"),
     ("制造队列", "技术 · 工作台 · 医疗 · 防具"),
@@ -177,7 +174,6 @@ class RemoteAgentDialog(QDialog):
         self._palette = surface_palette()
         self._test_worker: RemoteConnectivityWorker | None = None
         self._fingerprint_worker: RemoteFingerprintWorker | None = None
-        self._pair_worker: RemotePairWorker | None = None
         self._closing = False
         self._rendered_receipts_text = ""
         self._connection_dirty = False
@@ -505,11 +501,11 @@ class RemoteAgentDialog(QDialog):
         token_layout.setContentsMargins(0, 0, 0, 0)
         token_layout.setSpacing(6)
         self.edit_token = PasswordLineEdit(token_box)
-        self.edit_token.setPlaceholderText("可选旧版令牌（至少 24 位）")
+        self.edit_token.setPlaceholderText("输入 DFMAA_AGENT_TOKEN（至少 24 位）")
         self.edit_token.setMinimumWidth(130)
         self.edit_token.setMaximumWidth(180)
         self.btn_generate_token = PushButton(FluentIcon.SYNC, "随机生成", token_box)
-        self.btn_generate_token.setToolTip("可选旧版用法：生成 43 位随机令牌并填入输入框")
+        self.btn_generate_token.setToolTip("生成 43 位随机令牌并填入输入框")
         self.btn_generate_token.clicked.connect(self._generate_token_clicked)
         self.btn_apply_token = PushButton("应用令牌", token_box)
         self.btn_apply_token.clicked.connect(lambda: self._apply_token_clicked())
@@ -518,8 +514,8 @@ class RemoteAgentDialog(QDialog):
         token_layout.addWidget(self.btn_apply_token)
         form.addWidget(
             self._row(
-                "手动令牌（可选）",
-                "保留给旧版远端 Agent 兼容；推荐直接使用下方「首次配对」，无需设置 DFMAA_AGENT_TOKEN。",
+                "远端令牌",
+                "与远端 Agent 的 DFMAA_AGENT_TOKEN 相同；只写入当前进程环境变量，不保存到磁盘。",
                 token_box,
                 content,
             )
@@ -531,26 +527,6 @@ class RemoteAgentDialog(QDialog):
         token_status_layout.setContentsMargins(6, 0, 6, 4)
         token_status_layout.addWidget(self.token_status_lbl)
         form.addWidget(token_status_wrap)
-
-        pair_row = QWidget(content)
-        pair_layout = QHBoxLayout(pair_row)
-        pair_layout.setContentsMargins(0, 0, 0, 0)
-        pair_layout.setSpacing(6)
-        self.pair_status_lbl = CaptionLabel("尚未配对", pair_row)
-        self.pair_status_lbl.setWordWrap(True)
-        self.btn_pair = PushButton("首次配对", pair_row)
-        self.btn_pair.setToolTip("生成配对码；在远端 Agent 控制台确认后自动保存本机凭据")
-        self.btn_pair.clicked.connect(self._pair_clicked)
-        pair_layout.addWidget(self.pair_status_lbl, 1)
-        pair_layout.addWidget(self.btn_pair)
-        form.addWidget(
-            self._row(
-                "首次配对",
-                "点击后记住配对码，在远端 Agent 控制台核对相同配对码并按 y 允许；成功后令牌安全保存在本机，后续无需再输入。",
-                pair_row,
-                content,
-            )
-        )
         return self._finish_page(scroll, form)
 
     def _build_task_page(self) -> ScrollArea:
@@ -929,7 +905,6 @@ class RemoteAgentDialog(QDialog):
     def _connect_signals(self) -> None:
         for edit in (self.edit_url, self.edit_fingerprint, self.edit_ca, self.edit_token):
             edit.textChanged.connect(self._mark_connection_dirty)
-        self.edit_url.textChanged.connect(self._refresh_token_status)
 
         for combo in (self.combo_task, self.combo_plan, self.combo_env, self.combo_level):
             combo.currentIndexChanged.connect(self._on_task_choice_changed)
@@ -956,121 +931,16 @@ class RemoteAgentDialog(QDialog):
 
     # ---------- 令牌 / 连通性 ----------
 
-    def _saved_token_for_url(self, url: str) -> str:
-        try:
-            return CredentialStore().get(url) or ""
-        except Exception:
-            return ""
-
     def _refresh_token_status(self) -> None:
-        env_token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip()
-        url = self.edit_url.text().strip()
-        saved = self._saved_token_for_url(url) if url else ""
-        if env_token and len(env_token) < 24:
-            text, color = "环境变量令牌长度不足 24 位；可删除该变量后使用已配对凭据", self._error_text_color()
-        elif env_token:
-            text, color = "当前进程已设置旧版令牌（不显示内容），优先于本机凭据", self._success_text_color()
-        elif saved:
-            text, color = "本机已保存该地址的配对凭据（不显示内容），无需设置环境变量", self._success_text_color()
+        token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip()
+        if not token:
+            text, color = "当前进程未设置 DFMAA_AGENT_TOKEN", self._warning_text_color()
+        elif len(token) < 24:
+            text, color = "当前进程令牌长度不足 24 位", self._error_text_color()
         else:
-            text, color = "尚未配对：填写 URL 后点击「首次配对」", self._warning_text_color()
+            text, color = "当前进程已设置令牌（不显示内容）", self._success_text_color()
         self.token_status_lbl.setText(text)
         self.token_status_lbl.setStyleSheet(f"color: {color};")
-        if hasattr(self, "pair_status_lbl"):
-            if saved:
-                self.pair_status_lbl.setText("已配对并保存本机凭据")
-            elif env_token:
-                self.pair_status_lbl.setText("当前使用旧版环境变量令牌")
-            elif self._pair_worker is None or not self._pair_worker.isRunning():
-                self.pair_status_lbl.setText("尚未配对")
-
-    def _pair_clicked(self) -> None:
-        if self._pair_worker is not None and self._pair_worker.isRunning():
-            return
-        try:
-            url, ca, fp = self._validated_connection_fields()
-            self._save_connection_fields()
-        except ValueError as exc:
-            self._set_notice(str(exc), True)
-            return
-        except Exception as exc:
-            self._set_notice(f"保存连接配置失败：{exc}", True)
-            return
-        pair_code = generate_pair_code()
-        worker = RemotePairWorker(
-            url,
-            ca_file=ca or None,
-            fingerprint=fp or None,
-            device_name=socket.gethostname(),
-            pair_code=pair_code,
-            parent=self,
-        )
-        self._pair_worker = worker
-        worker.result_ready.connect(self._on_pair_ready)
-        worker.failed.connect(self._on_pair_failed)
-        worker.finished.connect(self._on_pair_finished)
-        self.btn_pair.setEnabled(False)
-        self.btn_pair.setText("等待远端确认…")
-        self.pair_status_lbl.setText(f"配对码：{pair_code}（请在远端 Agent 控制台确认）")
-        self._set_notice(
-            f"已发起配对，配对码 {pair_code}。请在远端 Agent 控制台核对设备名与相同配对码，输入 y 允许。"
-        )
-        worker.start()
-
-    def _on_pair_ready(self, result: Any) -> None:
-        if self._closing:
-            return
-        token = result.get("token") if isinstance(result, dict) else ""
-        url = self.edit_url.text().strip()
-        try:
-            CredentialStore().save(url, str(token or ""))
-        except Exception as exc:
-            self._set_notice(f"配对成功但保存本机凭据失败：{exc}", True)
-            return
-        # 配对成功后使用新凭据；移除旧版环境变量覆盖，避免继续使用旧令牌。
-        os.environ.pop("DFMAA_AGENT_TOKEN", None)
-        self.edit_token.blockSignals(True)
-        self.edit_token.clear()
-        self.edit_token.blockSignals(False)
-        self._refresh_token_status()
-        self._set_notice(
-            "配对成功，已安全保存本机凭据。现在可直接点击「测试连接」或「启动远端任务」。",
-            success=True,
-        )
-
-    def _on_pair_failed(self, message: str, code: str = "") -> None:
-        if self._closing:
-            return
-        self._set_notice(f"配对失败：{message}", True)
-        self._refresh_token_status()
-
-    def _on_pair_finished(self) -> None:
-        self._pair_worker = None
-        if not self._closing:
-            self.btn_pair.setEnabled(True)
-            self.btn_pair.setText("首次配对")
-
-    def _shutdown_pair_worker(self) -> None:
-        worker = self._pair_worker
-        self._pair_worker = None
-        if worker is None:
-            return
-        for signal_name, slot in (
-            ("result_ready", self._on_pair_ready),
-            ("failed", self._on_pair_failed),
-            ("finished", self._on_pair_finished),
-        ):
-            sig = getattr(worker, signal_name, None)
-            if sig is not None:
-                try:
-                    sig.disconnect(slot)
-                except (RuntimeError, TypeError):
-                    pass
-        try:
-            if worker.isRunning():
-                worker.wait()
-        except RuntimeError:
-            pass
 
     def apply_pending_token(self) -> bool:
         raw = self.edit_token.text().strip()
@@ -1303,7 +1173,7 @@ class RemoteAgentDialog(QDialog):
         ca = str(updates.get("remote_agent_ca_file") or "")
         fp = str(updates.get("remote_agent_fingerprint") or "")
         missing_ca = bool(ca and not Path(ca).is_file())
-        token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip() or self._saved_token_for_url(url)
+        token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip()
         if missing_ca:
             self._set_notice(
                 f"连接设置已保存，但根证书文件不存在：{ca}。连通性测试与启动可能失败。",
@@ -1317,12 +1187,12 @@ class RemoteAgentDialog(QDialog):
             )
         elif not token:
             self._set_notice(
-                "连接设置已保存到本机，但尚未配对或保存凭据；请点击「首次配对」。",
+                "连接设置已保存到本机。当前进程尚未设置 DFMAA_AGENT_TOKEN，启动前请应用令牌。",
                 warning=True,
             )
         elif len(token) < 24:
             self._set_notice(
-                "连接设置已保存到本机，但当前令牌长度不足 24 位。",
+                "连接设置已保存到本机，但当前进程令牌长度不足 24 位。",
                 warning=True,
             )
         else:
@@ -1470,12 +1340,6 @@ class RemoteAgentDialog(QDialog):
         except ValueError as exc:
             self._set_notice(str(exc), True)
             return
-        pending_token = self.edit_token.text().strip()
-        if not pending_token and not self._saved_token_for_url(url):
-            env_token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip()
-            if not env_token:
-                self._set_notice("尚未配对或保存凭据：请先点击「首次配对」。", True)
-                return
         task_config = self._collect_task_config()
         if task_config is None:
             return
@@ -1522,12 +1386,10 @@ class RemoteAgentDialog(QDialog):
         self._closing = True
         self._shutdown_test_worker()
         self._shutdown_fingerprint_worker()
-        self._shutdown_pair_worker()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
         self._shutdown_test_worker()
         self._shutdown_fingerprint_worker()
-        self._shutdown_pair_worker()
         super().closeEvent(event)

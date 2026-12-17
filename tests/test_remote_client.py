@@ -385,7 +385,6 @@ class RemoteCtlTests(unittest.TestCase):
         environment = {"DFMAA_AGENT_TOKEN": "super-secret-token-value"}
         if env:
             environment.update(env)
-        argv = ["--credential-file", str(self.tmp / "credentials.json"), *argv]
         with mock.patch.dict(os.environ, environment, clear=True), mock.patch.object(
             remote_ctl, "RemoteAgentClient", FakeClient
         ), redirect_stdout(stdout), redirect_stderr(stderr):
@@ -546,7 +545,7 @@ class RemoteCtlTests(unittest.TestCase):
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 code = remote_ctl.main(["--url", "http://127.0.0.1:8765", "ping"])
         self.assertEqual(code, 1)
-        self.assertIn("尚未配对", stderr.getvalue())
+        self.assertIn("DFMAA_AGENT_TOKEN", stderr.getvalue())
         self.assertEqual(stdout.getvalue(), "")
 
     def test_cli_start_prints_request_id_before_sending(self):

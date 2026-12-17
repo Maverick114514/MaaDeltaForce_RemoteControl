@@ -5,7 +5,6 @@ import hmac
 import ipaddress
 import json
 import os
-import re
 import signal
 import socket
 import ssl
@@ -23,7 +22,6 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from agent.remote_auth import AgentAuth, load_or_create_agent_token
 from agent.remote_tls import certificate_fingerprint_file, ensure_agent_identity
 from agent.remote_protocol import (
     MAX_BODY_BYTES,
@@ -74,7 +72,6 @@ _ERROR_STATUS = {
     "not_found": 404,
     "agent_config_error": 500,
     "unauthorized": 401,
-    "pairing_rejected": 403,
 }
 STOP_SIGNAL = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGINT)
 
@@ -713,26 +710,6 @@ class JobManager:
             time.sleep(0.2)
 
 
-def _console_approve_pairing(request: Mapping[str, Any]) -> bool:
-    """在远端 Agent 控制台人工确认配对请求；非交互环境默认拒绝。"""
-    if not sys.stdin or not getattr(sys.stdin, "isatty", lambda: False)():
-        print(
-            "收到配对请求，但当前不是交互式终端，已拒绝；请从交互式终端启动远端 Agent。",
-            file=sys.stderr,
-        )
-        return False
-    print("=" * 60)
-    print(f"收到来自 {request.get('address', '未知地址')} 的配对请求")
-    print(f"设备名称：{request.get('device_name', '')}")
-    print(f"配对码：{request.get('pair_code', '')}")
-    try:
-        answer = input("请确认客户端显示的配对码与上面完全一致；输入 y 允许，其他输入拒绝：")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
-    return answer.strip().lower() in ("y", "yes")
-
-
 class _RemoteHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -744,16 +721,10 @@ class RemoteAgentServer:
         config: RemoteAgentConfig,
         job_manager: JobManager,
         *,
-        token: str | None = None,
-        auth: AgentAuth | None = None,
-        approve_pairing: Callable[[Mapping[str, Any]], bool] | None = None,
+        token: str,
     ) -> None:
-        if auth is None:
-            if not isinstance(token, str) or len(token) < 24:
-                raise ValueError("远端 Agent 令牌长度至少为 24 个字符")
-            auth = AgentAuth(token)
-        if not isinstance(auth, AgentAuth):
-            raise ValueError("auth 必须是 AgentAuth")
+        if not isinstance(token, str) or len(token) < 24:
+            raise ValueError("远端 Agent 令牌长度至少为 24 个字符")
         if not isinstance(config, RemoteAgentConfig):
             raise ValueError("config 必须是 RemoteAgentConfig")
         if not isinstance(config.host, str) or not config.host.strip():
@@ -774,8 +745,7 @@ class RemoteAgentServer:
                 raise ValueError(f"无法加载 TLS 证书或私钥：{exc}") from None
 
         manager = job_manager
-        pairing_approver = approve_pairing or _console_approve_pairing
-        expected_auth = ""  # 兼容占位：实际校验由 AgentAuth 完成
+        expected_auth = f"Bearer {token}"
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "DFMAARemoteAgent/1"
@@ -830,15 +800,10 @@ class RemoteAgentServer:
                 if urlsplit(self.path).path != "/v1/commands":
                     self._not_found()
                     return
-                auth_header = self.headers.get("Authorization", "")
-                authenticated = False
-                if auth_header:
-                    prefix = "Bearer "
-                    supplied = auth_header[len(prefix):] if auth_header.startswith(prefix) else ""
-                    if not supplied or not auth.verify(supplied):
-                        self._send_error(401, "", "unauthorized", "认证失败")
-                        return
-                    authenticated = True
+                auth = self.headers.get("Authorization", "")
+                if not hmac.compare_digest(auth, expected_auth):
+                    self._send_error(401, "", "unauthorized", "认证失败")
+                    return
                 length_header = self.headers.get("Content-Length")
                 try:
                     length = int(length_header) if length_header is not None else -1
@@ -867,22 +832,7 @@ class RemoteAgentServer:
                     request_id = envelope["request_id"]
                     command = envelope["command"]
                     payload = envelope["payload"]
-                    if command == "pair_request":
-                        result = self._pair(payload)
-                    elif not authenticated:
-                        self._send_error(401, "", "unauthorized", "认证失败")
-                        return
-                    elif command == "ping":
-                        if payload:
-                            raise RemoteProtocolError("invalid_request", "ping payload 必须为空对象")
-                        current = manager.status()
-                        result = {
-                            "device_name": socket.gethostname(),
-                            "busy": current["busy"],
-                            "state": current["state"],
-                        }
-                    else:
-                        result = self._dispatch(command, payload, request_id)
+                    result = self._dispatch(command, payload, request_id)
                     self._send_json(
                         200,
                         {
@@ -899,43 +849,18 @@ class RemoteAgentServer:
                 except Exception:
                     self._send_error(500, request_id, "internal_error", "服务器内部错误")
 
-            def _pair(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-                extra = set(payload.keys()) - {"device_name", "pair_code"}
-                if extra:
-                    raise RemoteProtocolError("invalid_request", "pair_request 包含不允许的字段")
-                device_name = payload.get("device_name")
-                pair_code = payload.get("pair_code")
-                if not isinstance(device_name, str) or not device_name.strip():
-                    raise RemoteProtocolError("invalid_request", "device_name 必须是非空字符串")
-                if len(device_name) > 128:
-                    raise RemoteProtocolError("invalid_request", "device_name 过长")
-                if not isinstance(pair_code, str) or not re.fullmatch(
-                    r"[A-Za-z0-9]{4}-[A-Za-z0-9]{4}", pair_code.strip()
-                ):
-                    raise RemoteProtocolError("invalid_request", "pair_code 格式应为 XXXX-XXXX")
-                request = {
-                    "device_name": " ".join(device_name.split())[:64] or "未命名设备",
-                    "pair_code": pair_code.strip().upper(),
-                    "address": self.client_address[0] if self.client_address else "",
-                }
-                try:
-                    approved = bool(pairing_approver(request))
-                except Exception:
-                    approved = False
-                if not approved:
-                    raise RemoteProtocolError(
-                        "pairing_rejected", "配对请求未获远端用户允许或配对码不匹配"
-                    )
-                token_value, record = auth.add_client(request["device_name"])
-                return {
-                    "token": token_value,
-                    "client_id": record["client_id"],
-                    "device_name": socket.gethostname(),
-                }
-
             def _dispatch(
                 self, command: str, payload: Mapping[str, Any], request_id: str
             ) -> dict[str, Any]:
+                if command == "ping":
+                    if payload:
+                        raise RemoteProtocolError("invalid_request", "ping payload 必须为空对象")
+                    current = manager.status()
+                    return {
+                        "device_name": socket.gethostname(),
+                        "busy": current["busy"],
+                        "state": current["state"],
+                    }
                 if command == "get_status":
                     if payload:
                         raise RemoteProtocolError("invalid_request", "get_status payload 必须为空对象")
@@ -1046,15 +971,14 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(port, bool) or not isinstance(port, int):
         print("remote_agent_port 必须是整数", file=sys.stderr)
         return 1
-    state_dir = Path(args.state_dir).expanduser().resolve()
-    try:
-        token, token_path = load_or_create_agent_token(state_dir)
-    except (OSError, ValueError) as exc:
-        print(f"无法准备远端 Agent 令牌：{exc}", file=sys.stderr)
+    token = os.environ.get("DFMAA_AGENT_TOKEN", "")
+    if len(token) < 24:
+        print("未设置 DFMAA_AGENT_TOKEN 或令牌长度不足 24 个字符", file=sys.stderr)
         return 1
     if bool(tls_cert) != bool(tls_key):
         print("远端 Agent TLS 证书和私钥必须同时配置", file=sys.stderr)
         return 1
+    state_dir = Path(args.state_dir).expanduser().resolve()
     tls_fingerprint: str | None = None
     if not tls_cert and not tls_key:
         # 回环监听保留 HTTP（通常经 SSH 隧道访问）；非回环监听自动生成自签证书。
@@ -1084,17 +1008,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     manager.recover()
     try:
-        auth = AgentAuth(token, clients_path=state_dir / "clients.json")
-        server = RemoteAgentServer(config, manager, token=token, auth=auth)
+        server = RemoteAgentServer(config, manager, token=token)
     except (ValueError, OSError) as exc:
         print(f"无法启动远端 Agent：{exc}", file=sys.stderr)
         return 1
     print(f"远端 Agent 监听 {config.host}:{server.port}")
     print(f"状态目录：{state_dir}")
-    if token_path is not None:
-        print(f"已自动生成主令牌并保存到：{token_path}（无需手工设置环境变量）")
-    else:
-        print("主令牌来源：环境变量 DFMAA_AGENT_TOKEN")
     if tls_fingerprint:
         print(f"TLS 证书指纹（SHA-256）：{tls_fingerprint}")
     try:

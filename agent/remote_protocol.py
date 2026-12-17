@@ -21,7 +21,7 @@ ALLOWED_TASKS = frozenset(
 )
 ALLOWED_ENVS = frozenset({"prod", "dev"})
 ALLOWED_LEVELS = frozenset({"all", "1", "2", "3"})
-ALLOWED_COMMANDS = frozenset({"ping", "start_job", "get_status", "get_logs", "stop_job", "pair_request"})
+ALLOWED_COMMANDS = frozenset({"ping", "start_job", "get_status", "get_logs", "stop_job"})
 
 TASK_CONFIG_KEYS = frozenset(
     {

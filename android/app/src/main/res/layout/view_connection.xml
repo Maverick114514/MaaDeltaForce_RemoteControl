@@ -22,7 +22,7 @@
             <TextView
                 style="@style/Label.Muted"
                 android:layout_marginTop="6dp"
-                android:text="手机与远端 Agent 需网络互通。公网地址必须使用 https；首次连接推荐点击「读取并核对指纹」，再点「首次配对」由远端确认。凭据只加密保存在本机，不写入日志。" />
+                android:text="手机与远端 Agent 需网络互通。公网地址必须使用 https；首次连接推荐点击「读取并核对指纹」。令牌只保存在本机，不写入日志。" />
 
             <TextView
                 style="@style/FieldLabel"
@@ -38,13 +38,13 @@
 
             <TextView
                 style="@style/FieldLabel"
-                android:text="手动令牌（可选，旧版用法；DFMAA_AGENT_TOKEN 至少 24 个字符）" />
+                android:text="认证令牌 DFMAA_AGENT_TOKEN（至少 24 个字符）" />
 
             <EditText
                 android:id="@+id/edit_token"
                 style="@style/Input"
                 android:fontFamily="monospace"
-                android:hint="推荐使用下方「首次配对」，无需填写令牌"
+                android:hint="DFMAA_AGENT_TOKEN"
                 android:importantForAutofill="no"
                 android:inputType="textPassword"
                 android:singleLine="true" />
@@ -78,13 +78,7 @@
                 android:id="@+id/tv_token_state"
                 style="@style/Label.Muted"
                 android:layout_marginTop="8dp"
-                android:text="尚未配对或保存令牌。" />
-
-            <Button
-                android:id="@+id/btn_pair"
-                style="@style/Btn.Primary"
-                android:layout_marginTop="8dp"
-                android:text="首次配对（无需手工令牌）" />
+                android:text="尚未保存令牌。" />
 
             <TextView
                 style="@style/FieldLabel"

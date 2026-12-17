@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -79,7 +78,7 @@ public class MainActivity extends Activity {
 
     // Connection
     private EditText editUrl, editCa, editFingerprint, editToken;
-    private Button btnPickCa, btnFetchFingerprint, btnGenerateToken, btnToggleToken, btnPair, btnSaveConnection, btnTestConnection;
+    private Button btnPickCa, btnFetchFingerprint, btnGenerateToken, btnToggleToken, btnSaveConnection, btnTestConnection;
     private TextView tvTokenState, tvConnResult;
 
     // Task
@@ -248,7 +247,6 @@ public class MainActivity extends Activity {
         btnFetchFingerprint = findViewById(R.id.btn_fetch_fingerprint);
         btnGenerateToken = findViewById(R.id.btn_generate_token);
         btnToggleToken = findViewById(R.id.btn_toggle_token);
-        btnPair = findViewById(R.id.btn_pair);
         btnSaveConnection = findViewById(R.id.btn_save_connection);
         btnTestConnection = findViewById(R.id.btn_test_connection);
         tvTokenState = findViewById(R.id.tv_token_state);
@@ -325,7 +323,6 @@ public class MainActivity extends Activity {
             }
         });
         btnTestConnection.setOnClickListener(v -> testConnection());
-        btnPair.setOnClickListener(v -> startPairing());
     }
 
     private void applyTokenTransformation() {
@@ -340,11 +337,11 @@ public class MainActivity extends Activity {
     private void updateTokenState() {
         String stored = AppStore.getToken(this);
         if (stored.isEmpty()) {
-            tvTokenState.setText("尚未配对或保存令牌。推荐点击「首次配对」由远端确认，无需手工设置 DFMAA_AGENT_TOKEN。");
-            editToken.setHint("推荐使用「首次配对」，无需填写令牌");
+            tvTokenState.setText("尚未保存令牌。随机生成后需在远端 Agent 设置同一个 DFMAA_AGENT_TOKEN。");
+            editToken.setHint("DFMAA_AGENT_TOKEN");
         } else {
-            tvTokenState.setText("已加密保存本机凭据（" + stored.length() + " 个字符）。可继续使用「首次配对」更新；手工输入新令牌后需保存才会覆盖。");
-            editToken.setHint("已保存凭据；输入新令牌可替换");
+            tvTokenState.setText("已保存令牌（" + stored.length() + " 个字符）。输入新令牌可替换；随机生成后需保存或启动任务才会覆盖。");
+            editToken.setHint("已保存令牌；输入新令牌可替换");
         }
     }
 
@@ -356,119 +353,6 @@ public class MainActivity extends Activity {
         tokenVisible = true;
         applyTokenTransformation();
         showToast("已生成令牌。请保存连接，并在远端 Agent 设置同一个 DFMAA_AGENT_TOKEN。");
-    }
-
-    private ConnectionConfig collectPairTarget() {
-        String url;
-        try {
-            url = AgentApi.normalizeBaseUrl(editUrl.getText().toString());
-        } catch (AgentApi.ApiException e) {
-            setConnResult("连接配置错误：" + e.display(), R.color.red);
-            return null;
-        }
-        String fpRaw = editFingerprint.getText().toString().trim();
-        String fingerprint = "";
-        if (!fpRaw.isEmpty()) {
-            try {
-                fingerprint = AgentApi.normalizeFingerprint(fpRaw);
-            } catch (AgentApi.ApiException e) {
-                setConnResult("证书指纹错误：" + e.display(), R.color.red);
-                return null;
-            }
-        }
-        String caName = editCa.getText().toString().trim();
-        File caFile = null;
-        if (!fingerprint.isEmpty() && !caName.isEmpty()) {
-            setConnResult("证书指纹与 CA 证书只能填写一种；推荐使用证书指纹。", R.color.red);
-            return null;
-        }
-        if (!fingerprint.isEmpty() && url.toLowerCase(Locale.ROOT).startsWith("http://")) {
-            setConnResult("http:// 连接不能使用证书指纹；只有 https:// 地址才能固定证书。", R.color.red);
-            return null;
-        }
-        if (!caName.isEmpty()) {
-            if (!AppStore.CA_FILE_NAME.equals(caName)) {
-                setConnResult("CA 证书只能通过「选择」导入 PEM 文件；清空此栏可改用系统证书。", R.color.red);
-                return null;
-            }
-            caFile = new File(getFilesDir(), caName);
-            if (!caFile.isFile()) {
-                setConnResult("CA 证书文件不存在，请重新选择或清空此栏。", R.color.red);
-                return null;
-            }
-        }
-        return new ConnectionConfig(url, "", caFile, fingerprint);
-    }
-
-    private static String newPairCode() {
-        String alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        SecureRandom random = new SecureRandom();
-        StringBuilder out = new StringBuilder(9);
-        for (int i = 0; i < 8; i++) {
-            if (i == 4) {
-                out.append('-');
-            }
-            out.append(alphabet.charAt(random.nextInt(alphabet.length())));
-        }
-        return out.toString();
-    }
-
-    private void startPairing() {
-        ConnectionConfig target = collectPairTarget();
-        if (target == null) {
-            return;
-        }
-        String code = newPairCode();
-        String deviceName = (Build.MANUFACTURER + " " + Build.MODEL).trim();
-        if (deviceName.isEmpty()) {
-            deviceName = "Android";
-        }
-        final String shownDevice = deviceName.length() > 64 ? deviceName.substring(0, 64) : deviceName;
-        new AlertDialog.Builder(this)
-                .setTitle("首次配对")
-                .setMessage("配对码：" + code + "\n\n设备名称：" + shownDevice
-                        + "\n\n请到远端 Agent 的启动控制台核对设备名称，并输入 y 允许配对。"
-                        + "点击「发起配对」后请等待远端确认。")
-                .setPositiveButton("发起配对", (dialog, which) -> doPair(target, code, shownDevice))
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void doPair(ConnectionConfig target, String code, String deviceName) {
-        btnPair.setEnabled(false);
-        setConnResult("已发起配对（配对码 " + code + "），请在远端 Agent 控制台输入 y 允许…", R.color.muted);
-        runIo(() -> AgentApi.pairRequest(
-                        target.url, target.caFile, target.fingerprint, deviceName, code),
-                new Done<JSONObject>() {
-            @Override
-            public void ok(JSONObject result) {
-                btnPair.setEnabled(true);
-                String token = result.optString("token", "");
-                try {
-                    AgentApi.validateToken(token);
-                    String caName = target.caFile == null ? "" : AppStore.CA_FILE_NAME;
-                    AppStore.saveConnection(
-                            MainActivity.this, target.url, caName, target.fingerprint, token);
-                } catch (AgentApi.ApiException | IllegalStateException e) {
-                    setConnResult("配对成功但保存本机凭据失败：" + e.getMessage(), R.color.red);
-                    return;
-                }
-                editUrl.setText(target.url);
-                editFingerprint.setText(target.fingerprint);
-                editToken.setText("");
-                updateTokenState();
-                connected = false;
-                updateIdleTopStatus();
-                setConnResult("配对成功，已加密保存本机凭据。现在可直接测试连接或启动任务。", R.color.green);
-                updateButtons();
-            }
-
-            @Override
-            public void fail(AgentApi.ApiException error) {
-                btnPair.setEnabled(true);
-                setConnResult("配对失败：" + error.display(), R.color.red);
-            }
-        });
     }
 
     private ConnectionConfig collectConnection(boolean saveAndClearToken) {

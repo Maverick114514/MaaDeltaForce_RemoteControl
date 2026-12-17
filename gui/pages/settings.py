@@ -244,8 +244,8 @@ class SettingsPage(ScrollArea):
         self._cards.append(c_remote_ca)
 
         c_remote_token = SettingsRowCard(
-            "远端 Agent 凭据",
-            "推荐在远端 Agent 控制台使用「首次配对」，令牌加密保存到系统凭据库；旧版环境变量 DFMAA_AGENT_TOKEN（至少 24 个字符）仍兼容且优先，不保存在设置文件",
+            "远端 Agent 令牌",
+            "只从启动 GUI 的环境变量 DFMAA_AGENT_TOKEN 读取（至少 24 个字符），不保存在设置文件，也不在界面显示",
             container,
         )
         c_remote_token.add_control(CaptionLabel("环境变量 DFMAA_AGENT_TOKEN", c_remote_token))
