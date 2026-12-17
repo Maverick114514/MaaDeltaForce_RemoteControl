@@ -24,3 +24,11 @@ cloud_wake_lead_seconds: 150
 cloud_keepalive_interval: 180
 stash_full_retry_interval: 1800
 notify_webhook_url: ""
+
+# 本地模式（native）启动与退出
+# 启动器路径留空时不会自动启动游戏，只能接管已运行的游戏窗口
+local_launcher_path: ""
+local_launch_timeout_seconds: 180
+local_exit_timeout_seconds: 30
+local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
+local_exit_confirm_texts: ["确认退出"]

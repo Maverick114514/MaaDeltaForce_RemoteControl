@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
@@ -105,9 +105,23 @@ class SettingsPage(ScrollArea):
         else:
             self.spin_cdp.hide()
 
+        c_launch = SettingsRowCard(
+            "本地游戏启动器",
+            "本地模式启动/唤醒游戏时使用的官网启动器 .exe；留空则不自动启动，只能接管已运行的游戏窗口",
+            container,
+        )
+        self.edit_local_launcher = LineEdit(c_launch)
+        self.edit_local_launcher.setPlaceholderText(r"C:\path\to\launcher.exe")
+        self.edit_local_launcher.setMinimumWidth(320)
+        self.btn_browse_launcher = PushButton(FluentIcon.FOLDER, "浏览", c_launch)
+        c_launch.add_control(self.edit_local_launcher)
+        c_launch.add_control(self.btn_browse_launcher)
+        grp_auto.addSettingCard(c_launch)
+        self._cards.append(c_launch)
+
         c_auto_exit = SettingsRowCard(
-            "等待期间自动退出云游戏（省时长）",
-            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏省时长，并在完工前 2.5 分钟自动重启收菜",
+            "等待期间自动退出游戏（省时长）",
+            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏或本地游戏，并在完工前 2.5 分钟自动重启收菜；本地模式需要先配置启动器路径",
             container,
         )
         self.sw_auto_exit = SwitchButton(c_auto_exit)
@@ -255,6 +269,7 @@ class SettingsPage(ScrollArea):
             self.chk_auto_update.setChecked(bool(gs.get("auto_check_update", True)))
             self.combo_mirror.setCurrentIndex(1 if str(gs.get("update_mirror_mode", "auto")) == "direct" else 0)
 
+            self.edit_local_launcher.setText(str(ucfg.get("local_launcher_path") or ""))
             self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
             self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
             self.spin_retry.setValue(int(ucfg.get("stash_full_retry_interval") or 1800))
@@ -267,6 +282,9 @@ class SettingsPage(ScrollArea):
         self.spin_cdp.valueChanged.connect(self._schedule_cdp_save)
         self.sw_draw.checkedChanged.connect(self._on_draw_changed)
 
+        self.edit_local_launcher.textChanged.connect(self._schedule_user_cfg_save)
+        self.edit_local_launcher.editingFinished.connect(self._flush_user_config)
+        self.btn_browse_launcher.clicked.connect(self._browse_local_launcher)
         self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
         self.spin_keepalive.valueChanged.connect(self._schedule_user_cfg_save)
         self.spin_retry.valueChanged.connect(self._schedule_user_cfg_save)
@@ -336,6 +354,23 @@ class SettingsPage(ScrollArea):
             return
         self._user_cfg_timer.start()
 
+    def _browse_local_launcher(self) -> None:
+        current = self.edit_local_launcher.text().strip()
+        start_dir = str(PROJECT_ROOT)
+        if current:
+            parent = os.path.dirname(current)
+            if parent and os.path.isdir(parent):
+                start_dir = parent
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择本地游戏启动器",
+            start_dir,
+            "可执行文件 (*.exe);;所有文件 (*)",
+        )
+        if path:
+            self.edit_local_launcher.setText(os.path.normpath(path))
+            self._flush_user_config()
+
     def _flush_user_config(self) -> None:
         if self._loading:
             return
@@ -346,6 +381,7 @@ class SettingsPage(ScrollArea):
                 "cloud_keepalive_interval": int(self.spin_keepalive.value()),
                 "stash_full_retry_interval": int(self.spin_retry.value()),
                 "notify_webhook_url": self.edit_webhook.text().strip(),
+                "local_launcher_path": self.edit_local_launcher.text().strip(),
             }
         )
         self._mark_saved()

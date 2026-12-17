@@ -125,6 +125,40 @@
 
 ---
 
+## 🖥️ 本地模式启动与退出
+
+本地模式（`--controller native` / 设置页选择「本地游戏客户端」）可以接管已经运行的游戏窗口，也可以在任务开始、到点唤醒时自动启动游戏。它不会假设游戏客户端支持 CLI，而是运行你配置的**游戏启动器**（例如官网下载的启动器 `.exe`），由启动器负责登录态、更新与反作弊；游戏窗口出现后再绑定 `UnrealWindow`（标题含「三角洲行动」）。
+
+### 配置
+
+```yaml
+# user_config.yaml
+local_launcher_path: "C:/Program Files/DF/launcher.exe"  # 留空 = 不自动启动，只接管已运行窗口
+local_launch_timeout_seconds: 180                          # 等待启动器/游戏的超时
+local_exit_timeout_seconds: 30                             # Alt+F4 后等待进程退出的超时
+local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
+local_exit_confirm_texts: ["确认退出"]
+```
+
+设置页「自动化与控制器 → 本地游戏启动器」可直接选择 `.exe` 并自动保存到 `user_config.yaml`。
+
+### 流程
+
+1. **初始启动**：已有唯一游戏窗口则直接接管；没有游戏时启动启动器（已有启动器窗口则复用，不重复拉起），在启动器窗口上 OCR 查找唯一的 `local_launcher_start_texts` 文案并点击一次，然后等待游戏窗口出现。
+2. **长等待退游**：无人值守循环中距下次收菜 ≥ `cloud_exit_min_wait` 且开启「等待期间自动退出游戏」时，把游戏窗口切到前台，校验 `GetForegroundWindow` 为该窗口后用 `SendInput` 发送 Alt+F4（等价手动 Alt+F4）；出现唯一 `local_exit_confirm_texts` 文案时点击确认。不会使用 `TerminateProcess`/`taskkill`，超时则报告失败并保持游戏在线。
+3. **到点唤醒**：休眠到下次收菜前 `cloud_wake_lead_seconds` 时重新执行启动流程，游戏窗口出现并重新绑定后继续原任务。
+4. **停止任务**：休眠中收到停止信号不会重新拉起游戏；运行中停止只停止 Maa 任务，不会强制关闭游戏。安全验证异常会请求退出并停止任务，需要人工完成验证。
+
+### 限制
+
+- 启动器的账号登录、更新提示、渠道选择、游戏安全验证等弹窗**不会自动处理**；遇到无法识别的弹窗时请在启动器/游戏内手动完成，或调整 `local_launcher_start_texts`。
+- OCR 仅在启动器上查找明确的开始文案；多个命中时不会猜测点击。
+- 本地模式只记录游戏窗口所属进程的 PID、创建时间、可执行文件路径和窗口句柄，不结束启动器、反作弊服务或其他进程。
+- 若 `local_launcher_path` 留空或使用 `--no-auto-launch`，本地模式只接管已运行的游戏，等待期间保持在线（不会发送云游戏保活 hover）。
+- 使用 `--no-auto-exit` 可禁用长等待自动退游。
+
+---
+
 ## ⚠️ 免责声明与风险提示
 
 > [!Note]
