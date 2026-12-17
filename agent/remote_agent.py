@@ -979,15 +979,18 @@ def main(argv: list[str] | None = None) -> int:
         print("远端 Agent TLS 证书和私钥必须同时配置", file=sys.stderr)
         return 1
     state_dir = Path(args.state_dir).expanduser().resolve()
+    tls_fingerprint: str | None = None
     if not tls_cert and not tls_key:
-        try:
-            identity = ensure_agent_identity(state_dir, host)
-        except (OSError, ValueError) as exc:
-            print(f"无法准备远端 Agent TLS 身份：{exc}", file=sys.stderr)
-            return 1
-        tls_cert = str(identity.cert_path)
-        tls_key = str(identity.key_path)
-        tls_fingerprint = identity.fingerprint
+        # 回环监听保留 HTTP（通常经 SSH 隧道访问）；非回环监听自动生成自签证书。
+        if not _is_loopback_host(host):
+            try:
+                identity = ensure_agent_identity(state_dir, host)
+            except (OSError, ValueError) as exc:
+                print(f"无法准备远端 Agent TLS 身份：{exc}", file=sys.stderr)
+                return 1
+            tls_cert = str(identity.cert_path)
+            tls_key = str(identity.key_path)
+            tls_fingerprint = identity.fingerprint
     else:
         try:
             tls_fingerprint = certificate_fingerprint_file(tls_cert)
@@ -1011,7 +1014,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"远端 Agent 监听 {config.host}:{server.port}")
     print(f"状态目录：{state_dir}")
-    print(f"TLS 证书指纹（SHA-256）：{tls_fingerprint}")
+    if tls_fingerprint:
+        print(f"TLS 证书指纹（SHA-256）：{tls_fingerprint}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

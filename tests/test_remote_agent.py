@@ -759,7 +759,7 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
                 pass
 
         with tempfile.TemporaryDirectory() as tmp:
-            config_path = self._config(tmp)
+            config_path = self._config(tmp, remote_agent_host="0.0.0.0")
             state_dir = Path(tmp) / "state"
             stdout = io.StringIO()
             env = dict(os.environ)
@@ -784,6 +784,41 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
                 f"TLS 证书指纹（SHA-256）：{certificate_fingerprint_file(cert)}",
                 stdout.getvalue(),
             )
+
+    def test_main_keeps_loopback_http_without_generating_identity(self):
+        from contextlib import redirect_stdout
+
+        class FakeServer:
+            def __init__(self, config, manager, *, token):
+                self.config = config
+                self.port = config.port
+
+            def serve_forever(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = self._config(tmp)
+            state_dir = Path(tmp) / "state"
+            stdout = io.StringIO()
+            env = dict(os.environ)
+            env["DFMAA_AGENT_TOKEN"] = TOKEN
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                remote_agent_module, "RemoteAgentServer", FakeServer
+            ), redirect_stdout(stdout):
+                code = remote_agent_entry.main(
+                    [
+                        "--config",
+                        str(config_path),
+                        "--state-dir",
+                        str(state_dir),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertFalse((state_dir / "identity").exists())
+            self.assertNotIn("TLS 证书指纹", stdout.getvalue())
 
     def test_main_refuses_partial_custom_certificate(self):
         with tempfile.TemporaryDirectory() as tmp:
