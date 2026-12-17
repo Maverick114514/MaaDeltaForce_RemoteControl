@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import inspect
+import io
 import tempfile
+from contextlib import redirect_stdout
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from agent.local_game import (
+    EXPECTED_GAME_EXE_NAME,
     LocalGameConfig,
     LocalGameError,
     LocalGameSession,
@@ -15,6 +18,8 @@ from agent.local_game import (
     TrackedGame,
     Win32Backend,
     executable_paths_match,
+    game_exe_filename_warning,
+    is_running_as_admin,
 )
 
 
@@ -347,6 +352,72 @@ class LocalGameTests(unittest.TestCase):
         locator.locate.assert_called_once()
         backend.click_hit.assert_called_once()
 
+    def test_ensure_running_refreshes_replaced_launcher_window(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.side_effect = [[], [GAME]]
+        backend.find_launcher_window.side_effect = [501, 501, 502]
+        backend.ensure_foreground.side_effect = [False, True]
+        backend.click_hit.return_value = True
+        locator = Mock(spec=TextLocator)
+        hit = make_hit()
+        locator.locate.return_value = [hit]
+        config = LocalGameConfig(
+            launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
+            launch_timeout_sec=1.0,
+            exit_confirm_delay_sec=0.0,
+        )
+        session = self._session(backend=backend, locator=locator, config=config)
+
+        self.assertEqual(session.ensure_running(), GAME)
+        backend.ensure_foreground.assert_has_calls([call(501), call(502)])
+        locator.locate.assert_called_once_with(502, config.launcher_start_labels)
+        backend.click_hit.assert_called_once_with(502, hit)
+
+    def test_ensure_running_rebinds_when_launcher_window_changes_after_foreground(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.side_effect = [[], [], [GAME]]
+        backend.find_launcher_window.side_effect = [501, 501, 502]
+        backend.ensure_foreground.return_value = True
+        backend.click_hit.return_value = True
+        locator = Mock(spec=TextLocator)
+        hit = make_hit()
+        locator.locate.side_effect = [[], [hit]]
+        config = LocalGameConfig(
+            launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
+            launch_timeout_sec=2.0,
+            exit_confirm_delay_sec=0.0,
+            poll_interval_sec=0.01,
+        )
+        session = self._session(backend=backend, locator=locator, config=config)
+
+        self.assertEqual(session.ensure_running(), GAME)
+        backend.ensure_foreground.assert_has_calls([call(501), call(502)])
+        self.assertEqual(locator.locate.call_args_list, [call(501, config.launcher_start_labels), call(502, config.launcher_start_labels)])
+        backend.click_hit.assert_called_once_with(502, hit)
+
+    def test_ensure_running_stops_with_login_expired_message(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = []
+        backend.find_launcher_window.return_value = 501
+        backend.ensure_foreground.return_value = True
+        locator = Mock(spec=TextLocator)
+        locator.locate.return_value = []
+        locator.locate_containing.return_value = [make_hit("登录已失效")]
+        config = LocalGameConfig(
+            launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
+            launch_timeout_sec=0.0,
+        )
+        session = self._session(backend=backend, locator=locator, config=config)
+
+        with self.assertRaises(LocalGameError) as ctx:
+            session.ensure_running()
+        self.assertIn("登录已失效", str(ctx.exception))
+        backend.click_hit.assert_not_called()
+        locator.locate_containing.assert_called_once_with(501, config.launcher_login_keywords)
+
     def test_ensure_running_ambiguous_start_label_raises_without_click(self) -> None:
         backend = Mock(spec=Win32Backend)
         backend.find_game_windows.return_value = []
@@ -368,6 +439,7 @@ class LocalGameTests(unittest.TestCase):
         backend.ensure_foreground.return_value = True
         locator = Mock(spec=TextLocator)
         locator.locate.return_value = []
+        locator.locate_containing.return_value = []
         config = LocalGameConfig(
             launcher_path=self.launcher_path,
             game_exe_path=Path(GAME.exe_path),
@@ -382,6 +454,64 @@ class LocalGameTests(unittest.TestCase):
         self.assertFalse(hasattr(Win32Backend, "terminate_process"))
         self.assertFalse(hasattr(Win32Backend, "kill_process"))
 
+    def test_ensure_running_notifies_once_when_foreground_fails(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = []
+        backend.find_launcher_window.return_value = 501
+        backend.ensure_foreground.return_value = False
+        locator = Mock(spec=TextLocator)
+        config = LocalGameConfig(
+            launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
+            launch_timeout_sec=60.0,
+        )
+        session = self._session(backend=backend, locator=locator, config=config)
+
+        with self.assertRaises(LocalGameError) as ctx:
+            session.ensure_running()
+        self.assertIn("前台", str(ctx.exception))
+        backend.ensure_foreground.assert_called_once_with(501)
+        locator.locate.assert_not_called()
+        backend.click_hit.assert_not_called()
+
+    def test_ensure_running_notifies_once_when_start_button_click_fails(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = []
+        backend.find_launcher_window.return_value = 501
+        backend.ensure_foreground.return_value = True
+        backend.click_hit.return_value = False
+        locator = Mock(spec=TextLocator)
+        locator.locate.return_value = [make_hit()]
+        session = self._session(backend=backend, locator=locator)
+
+        with self.assertRaises(LocalGameError) as ctx:
+            session.ensure_running()
+        self.assertIn("点击启动器开始按钮失败", str(ctx.exception))
+        backend.ensure_foreground.assert_called_once_with(501)
+        locator.locate.assert_called_once()
+        backend.click_hit.assert_called_once()
+
+    def test_ensure_running_does_not_repeat_foreground_when_start_button_missing(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = []
+        backend.find_launcher_window.return_value = 501
+        backend.ensure_foreground.return_value = True
+        locator = Mock(spec=TextLocator)
+        locator.locate.return_value = []
+        locator.locate_containing.return_value = []
+        config = LocalGameConfig(
+            launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
+            launch_timeout_sec=0.0,
+        )
+        session = self._session(backend=backend, locator=locator, config=config)
+
+        with self.assertRaises(LocalGameError) as ctx:
+            session.ensure_running()
+        self.assertIn("超时", str(ctx.exception))
+        backend.ensure_foreground.assert_called_once_with(501)
+        backend.click_hit.assert_not_called()
+
     def test_ensure_running_multiple_game_windows_is_ambiguous(self) -> None:
         backend = Mock(spec=Win32Backend)
         backend.find_game_windows.return_value = [
@@ -392,6 +522,71 @@ class LocalGameTests(unittest.TestCase):
 
         with self.assertRaises(LocalGameError):
             session.ensure_running()
+
+    def test_known_game_filename_has_no_warning(self) -> None:
+        self.assertIsNone(game_exe_filename_warning(f"D:/Games/{EXPECTED_GAME_EXE_NAME}"))
+        self.assertIsNone(game_exe_filename_warning(EXPECTED_GAME_EXE_NAME.casefold()))
+        self.assertIsNone(game_exe_filename_warning(EXPECTED_GAME_EXE_NAME[:-4]))
+        self.assertIsNone(game_exe_filename_warning(""))
+        self.assertIsNone(game_exe_filename_warning(None))
+
+    def test_unexpected_game_filename_warns_without_rejecting(self) -> None:
+        warning = game_exe_filename_warning("C:/Games/DeltaForce.exe")
+
+        self.assertIsNotNone(warning)
+        self.assertIn("DeltaForce.exe", warning)
+        self.assertIn(EXPECTED_GAME_EXE_NAME, warning)
+        self.assertIn("不会", warning)
+        self.assertIn("local_game_exe_path", warning)
+
+    def test_session_accepts_other_configured_filename_with_one_warning(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = [GAME]
+        session = self._session(backend=backend)
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            first = session.ensure_running()
+            second = session.ensure_running()
+
+        self.assertEqual(first, GAME)
+        self.assertEqual(second, GAME)
+        self.assertEqual(output.getvalue().count("警告："), 1)
+        self.assertIn("DeltaForce.exe", output.getvalue())
+
+    def test_is_running_as_admin_on_windows_queries_isuseradmin(self) -> None:
+        shell32 = Mock()
+        shell32.IsUserAnAdmin.return_value = 1
+        with patch("agent.local_game.sys.platform", "win32"):
+            with patch("agent.local_game.ctypes.WinDLL", return_value=shell32):
+                self.assertTrue(is_running_as_admin())
+        shell32.IsUserAnAdmin.assert_called_once_with()
+
+    def test_is_running_as_admin_is_false_off_windows(self) -> None:
+        with patch("agent.local_game.sys.platform", "linux"):
+            self.assertFalse(is_running_as_admin())
+
+    def test_start_process_falls_back_to_runas_when_launcher_requires_elevation(self) -> None:
+        backend = Win32Backend()
+        error = OSError("The requested operation requires elevation")
+        error.winerror = 740
+        with patch("agent.local_game.subprocess.Popen", side_effect=error):
+            with patch.object(
+                backend, "_start_process_elevated", return_value=4321
+            ) as elevated:
+                pid = backend.start_process(self.launcher_path)
+
+        self.assertEqual(pid, 4321)
+        elevated.assert_called_once_with(self.launcher_path)
+
+    def test_start_process_reports_other_launcher_errors(self) -> None:
+        backend = Win32Backend()
+        error = OSError("access denied")
+        with patch("agent.local_game.subprocess.Popen", side_effect=error):
+            with self.assertRaises(LocalGameError) as ctx:
+                backend.start_process(self.launcher_path)
+
+        self.assertIn("启动启动器失败", str(ctx.exception))
 
 
 if __name__ == "__main__":

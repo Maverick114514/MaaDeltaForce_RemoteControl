@@ -15,12 +15,48 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 ERROR_ACCESS_DENIED = 5
 SW_RESTORE = 9
 SW_SHOW = 5
+SW_SHOWNORMAL = 1
+
+# 三角洲行动客户端主程序的已知文件名（Task Manager 中的进程文件名）。
+EXPECTED_GAME_EXE_NAME = "DeltaForceClient-Win64-Shipping.exe"
+# 启动器窗口切到前台后，等待“开始游戏”按钮出现的最长时间。
+LAUNCHER_START_BUTTON_TIMEOUT_SEC = 15.0
 
 
 def normalize_executable_path(path: str | Path) -> str:
     """Normalize an executable path for case-insensitive Windows comparison."""
     text = os.path.expanduser(str(path))
     return os.path.normcase(os.path.normpath(text)).replace("\\", "/").casefold()
+
+
+def is_running_as_admin() -> bool:
+    """当前进程是否已使用管理员令牌运行（Windows）。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.WinDLL("shell32", use_last_error=True).IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def game_exe_filename_warning(path: str | Path | None) -> str | None:
+    """配置的游戏可执行文件名不是已知客户端名时返回警告，但不拒绝该路径。"""
+    if path is None:
+        return None
+    text = str(path).strip()
+    if not text:
+        return None
+    name = Path(text).name
+    if not name:
+        return None
+    expected = EXPECTED_GAME_EXE_NAME.casefold()
+    if name.casefold() in {expected, Path(expected).stem.casefold()}:
+        return None
+    return (
+        f"警告：local_game_exe_path 的文件名「{name}」不是已知的三角洲行动客户端文件名 "
+        f"「{EXPECTED_GAME_EXE_NAME}」。仍会按该路径严格校验游戏进程，不会仅因文件名不同而拒绝；"
+        "如选错文件请更正 local_game_exe_path。"
+    )
 
 
 def executable_paths_match(actual: str | Path, expected: str | Path) -> bool:
@@ -44,6 +80,16 @@ class LocalGameConfig:
     exit_timeout_sec: float = 30.0
     exit_confirm_delay_sec: float = 3.0
     launcher_start_labels: tuple[str, ...] = ("启动游戏", "开始游戏", "进入游戏")
+    launcher_login_keywords: tuple[str, ...] = (
+        "登录已失效",
+        "登录失效",
+        "重新登录",
+        "扫码登录",
+        "请登录",
+        "账号登录",
+        "QQ登录",
+        "微信登录",
+    )
     exit_confirm_labels: tuple[str, ...] = ("确认退出",)
     poll_interval_sec: float = 0.5
 
@@ -98,6 +144,19 @@ class LocalGameConfig:
             launcher_start_labels=_labels(
                 "local_launcher_start_texts", ("启动游戏", "开始游戏", "进入游戏")
             ),
+            launcher_login_keywords=_labels(
+                "local_launcher_login_texts",
+                (
+                    "登录已失效",
+                    "登录失效",
+                    "重新登录",
+                    "扫码登录",
+                    "请登录",
+                    "账号登录",
+                    "QQ登录",
+                    "微信登录",
+                ),
+            ),
             exit_confirm_labels=_labels("local_exit_confirm_texts", ("确认退出",)),
             poll_interval_sec=_number("local_poll_interval_seconds", 0.5, minimum=0.01),
         )
@@ -128,6 +187,8 @@ class TextHit:
 
 class TextLocator(Protocol):
     def locate(self, hwnd: int, labels: Sequence[str]) -> list[TextHit]: ...
+
+    def locate_containing(self, hwnd: int, keywords: Sequence[str]) -> list[TextHit]: ...
 
 
 class LocalGameError(RuntimeError):
@@ -305,8 +366,64 @@ class Win32Backend:
                 close_fds=True,
             )
         except OSError as exc:
+            if getattr(exc, "winerror", None) == 740 and sys.platform == "win32":
+                # 启动器清单要求管理员权限（manifest requireAdministrator）时，
+                # 以与资源管理器相同的 runas 方式拉起，由系统处理 UAC。
+                return self._start_process_elevated(path)
             raise LocalGameError(f"启动启动器失败: {exc}") from exc
         return int(process.pid)
+
+    def _start_process_elevated(self, path: Path) -> int:
+        if sys.platform != "win32":
+            raise LocalGameError("当前平台不支持管理员权限启动")
+        from ctypes import wintypes
+
+        class SHELLEXECUTEINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("fMask", wintypes.ULONG),
+                ("hwnd", wintypes.HWND),
+                ("lpVerb", wintypes.LPCWSTR),
+                ("lpFile", wintypes.LPCWSTR),
+                ("lpParameters", wintypes.LPCWSTR),
+                ("lpDirectory", wintypes.LPCWSTR),
+                ("nShow", ctypes.c_int),
+                ("hInstApp", wintypes.HINSTANCE),
+                ("lpIDList", ctypes.c_void_p),
+                ("lpClass", wintypes.LPCWSTR),
+                ("hkeyClass", wintypes.HKEY),
+                ("dwHotKey", wintypes.DWORD),
+                ("hIcon", wintypes.HANDLE),
+                ("hProcess", wintypes.HANDLE),
+            ]
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        kernel32 = self._kernel32()
+        shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+        shell32.ShellExecuteExW.restype = wintypes.BOOL
+        info = SHELLEXECUTEINFOW()
+        info.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+        info.fMask = 0x00000040 | 0x00000100  # SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
+        info.lpVerb = "runas"
+        info.lpFile = str(path)
+        info.lpDirectory = str(path.parent)
+        info.nShow = SW_SHOWNORMAL
+        ok = shell32.ShellExecuteExW(ctypes.byref(info))
+        if not ok:
+            error = ctypes.get_last_error()
+            if error == 1223:
+                raise LocalGameError("启动启动器需要管理员权限，但 UAC 提权被取消")
+            raise LocalGameError(f"启动启动器失败（提权）: {ctypes.WinError(error)}")
+        pid = 0
+        if info.hProcess:
+            kernel32.GetProcessId.argtypes = [wintypes.HANDLE]
+            kernel32.GetProcessId.restype = wintypes.DWORD
+            pid = int(kernel32.GetProcessId(info.hProcess))
+            kernel32.CloseHandle(info.hProcess)
+        if not pid:
+            raise LocalGameError("启动启动器失败（提权）: 未取得启动器进程 PID")
+        print(f"[LocalGame] 已通过 UAC 提权启动启动器 pid={pid}: {path}", flush=True)
+        return pid
 
     def ensure_foreground(self, hwnd: int) -> bool:
         if sys.platform != "win32":
@@ -493,6 +610,7 @@ class LocalGameSession:
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or (lambda seconds: time.sleep(seconds))
         self._current: TrackedGame | None = None
+        self._exe_name_warned = False
 
     @property
     def current(self) -> TrackedGame | None:
@@ -503,6 +621,11 @@ class LocalGameSession:
             raise LocalGameError(
                 "未配置本地游戏可执行文件路径 local_game_exe_path，无法校验游戏窗口所属进程"
             )
+        if not self._exe_name_warned:
+            self._exe_name_warned = True
+            warning = game_exe_filename_warning(self.config.game_exe_path)
+            if warning:
+                print(f"[LocalGame] {warning}", flush=True)
         return self.config.game_exe_path
 
     def _matches_configured_exe(self, game: TrackedGame) -> bool:
@@ -565,34 +688,74 @@ class LocalGameSession:
         deadline = self._clock() + self.config.launch_timeout_sec
         clicked = False
         warned_mismatch = False
+        foreground_ready = False
+        start_button_deadline: float | None = None
         while True:
             if not clicked:
-                if launcher_hwnd is None:
-                    launcher_hwnd = self.backend.find_launcher_window(
-                        path, launched_pid=launched_pid
+                refreshed_launcher = self.backend.find_launcher_window(
+                    path, launched_pid=launched_pid
+                )
+                if refreshed_launcher is not None and refreshed_launcher != launcher_hwnd:
+                    # 启动器常见“启动画面 → 主窗口”：窗口句柄变化后需要重新绑定并
+                    # 至多再切一次前台；同一窗口识别失败时不重复抢占前台。
+                    launcher_hwnd = refreshed_launcher
+                    foreground_ready = False
+                    start_button_deadline = None
+                if launcher_hwnd is not None and not foreground_ready:
+                    foreground = self.backend.ensure_foreground(launcher_hwnd)
+                    if not foreground:
+                        # 启动器常见“启动画面 → 主窗口”：启动画面关闭后旧 HWND 失效，
+                        # 仅在句柄已失效时刷新并重试一次；仍失败则通知用户，不循环抢占前台。
+                        refreshed_hwnd = self.backend.find_launcher_window(
+                            path, launched_pid=launched_pid
+                        )
+                        if refreshed_hwnd is not None and refreshed_hwnd != launcher_hwnd:
+                            launcher_hwnd = refreshed_hwnd
+                            foreground = self.backend.ensure_foreground(launcher_hwnd)
+                    if not foreground:
+                        raise LocalGameError(
+                            "无法将启动器窗口切换到前台；请手动切换到启动器后重新启动任务"
+                        )
+                    foreground_ready = True
+                    start_button_deadline = min(
+                        deadline,
+                        self._clock() + LAUNCHER_START_BUTTON_TIMEOUT_SEC,
                     )
-                if launcher_hwnd is not None:
-                    if self.backend.ensure_foreground(launcher_hwnd):
-                        if self._text_locator is not None:
-                            hits = self._text_locator.locate(
-                                launcher_hwnd, self.config.launcher_start_labels
+                if launcher_hwnd is not None and foreground_ready and self._text_locator is not None:
+                    hits = self._text_locator.locate(
+                        launcher_hwnd, self.config.launcher_start_labels
+                    )
+                    if len(hits) > 1:
+                        raise LocalGameError(
+                            f"启动器窗口同时出现 {len(hits)} 个启动按钮文案，无法确定点击目标；未点击"
+                        )
+                    if len(hits) == 1:
+                        if not self.backend.click_hit(launcher_hwnd, hits[0]):
+                            raise LocalGameError(
+                                "点击启动器开始按钮失败；请确认启动器窗口仍在前台后重新启动任务"
                             )
-                            if len(hits) > 1:
-                                raise LocalGameError(
-                                    f"启动器窗口同时出现 {len(hits)} 个启动按钮文案，无法确定点击目标；未点击"
-                                )
-                            if len(hits) == 1:
-                                if not self.backend.click_hit(launcher_hwnd, hits[0]):
-                                    print(
-                                        "[LocalGame] 点击启动器开始按钮失败，将继续等待重试",
-                                        flush=True,
-                                    )
-                                else:
-                                    clicked = True
-                                    print(
-                                        f"[LocalGame] 已点击启动器按钮「{hits[0].text}」，等待游戏窗口",
-                                        flush=True,
-                                    )
+                        clicked = True
+                        print(
+                            f"[LocalGame] 已点击启动器按钮「{hits[0].text}」，等待游戏窗口",
+                            flush=True,
+                        )
+                    elif (
+                        start_button_deadline is not None
+                        and self._clock() >= start_button_deadline
+                    ):
+                        login_hits = self._text_locator.locate_containing(
+                            launcher_hwnd, self.config.launcher_login_keywords
+                        )
+                        if login_hits:
+                            raise LocalGameError(
+                                "启动器登录已失效（识别到"
+                                f"「{login_hits[0].text}」）；测试已停止，"
+                                "请先完成登录后重新启动任务"
+                            )
+                        raise LocalGameError(
+                            f"等待启动器开始按钮超时（{LAUNCHER_START_BUTTON_TIMEOUT_SEC:g} 秒）；"
+                            "请确认启动器已完成登录/更新并停留在主界面后重新启动任务"
+                        )
 
             warn_now = not warned_mismatch
             games = self._find_configured_games(warn_mismatch=warn_now)

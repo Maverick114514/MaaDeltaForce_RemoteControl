@@ -133,15 +133,18 @@
 
 ```yaml
 # user_config.yaml
-local_game_exe_path: "C:/Program Files/DF/DeltaForceClient.exe"  # 必填：只校验游戏进程，不会直接启动它
+local_game_exe_path: "C:/path/to/DeltaForceClient-Win64-Shipping.exe"  # 必填：只校验游戏进程，不会直接启动它
 local_launcher_path: "C:/Program Files/DF/launcher.exe"           # 留空 = 不自动启动，只接管已运行窗口
 local_launch_timeout_seconds: 180                                 # 等待启动器/游戏的超时
 local_exit_timeout_seconds: 30                                    # Alt+F4 后等待进程退出的超时
 local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
+local_launcher_login_texts: ["登录已失效", "登录失效", "重新登录", "扫码登录", "请登录", "账号登录", "QQ登录", "微信登录"]
 local_exit_confirm_texts: ["确认退出"]
 ```
 
-设置页「自动化与控制器 → 本地游戏启动器 / 本地游戏可执行文件」可分别选择 `.exe` 并自动保存到 `user_config.yaml`。`local_game_exe_path` 必须指向三角洲客户端主程序；本地模式在接管窗口、绑定控制器、退出和重新唤醒前，都会核对窗口所属进程的实际可执行文件路径。未配置或路径不匹配时不会接管该窗口。
+设置页「自动化与控制器 → 本地游戏启动器 / 本地游戏可执行文件」可分别选择 `.exe` 并自动保存到 `user_config.yaml`。`local_game_exe_path` 必须指向三角洲客户端主程序；本地模式在接管窗口、绑定控制器、退出和重新唤醒前，都会核对窗口所属进程的实际可执行文件路径。未配置或路径不匹配时不会接管该窗口。已知客户端主程序文件名为 `DeltaForceClient-Win64-Shipping.exe`；若配置的可执行文件名不是它，只打印警告（设置页也会显示警告），仍按该路径严格校验进程，不会仅因文件名不同而拒绝。
+
+> **权限提示**：本地模式推荐直接以管理员身份运行 DFMAA（GUI 或 `maa_runner.py`）。三角洲启动器依赖管理员权限，DFMAA 已提权时启动启动器不会再弹 UAC；DFMAA 未提权时 Windows 会在每次启动启动器时弹出 UAC，取消则启动失败。设置页的「本地游戏启动器」卡片会显示当前是否已以管理员身份运行。
 
 ### 流程
 
@@ -153,9 +156,11 @@ local_exit_confirm_texts: ["确认退出"]
 ### 限制
 
 - 启动器的账号登录、更新提示、渠道选择、游戏安全验证等弹窗**不会自动处理**；遇到无法识别的弹窗时请在启动器/游戏内手动完成，或调整 `local_launcher_start_texts`。
+- 启动器登录失效时（OCR 识别到 `local_launcher_login_texts` 中的关键词），本地启动会在等待开始按钮的超时后停止并明确提示登录失效，不会盲目点击或继续重试；重新登录后再次启动任务即可。
+- 本地模式不会绕过 Windows UAC：未以管理员身份运行 DFMAA 时，启动需要管理员的启动器会由系统弹出 UAC 确认；代理程序无法也不应自动点击安全桌面。若要避免每次启动都确认 UAC，请以管理员身份运行 DFMAA。
 - OCR 仅在启动器上查找明确的开始文案；多个命中时不会猜测点击。
 - 本地模式只记录可执行文件路径与 `local_game_exe_path` 匹配的游戏窗口所属进程的 PID、创建时间、可执行文件路径和窗口句柄；不追踪启动器父子进程关系，也不结束启动器、反作弊服务或其他进程。
-- 必须配置 `local_game_exe_path`；未配置或窗口所属进程路径不匹配时会明确报错，不会猜测接管。若同时配置了 `local_launcher_path`，启动器拉起游戏后也必须出现匹配 `local_game_exe_path` 的窗口才会绑定。
+- 必须配置 `local_game_exe_path`；未配置或窗口所属进程路径不匹配时会明确报错，不会猜测接管。文件名不是 `DeltaForceClient-Win64-Shipping.exe` 只会警告、不会直接拒绝。若同时配置了 `local_launcher_path`，启动器拉起游戏后也必须出现匹配 `local_game_exe_path` 的窗口才会绑定。
 - 若 `local_launcher_path` 留空或使用 `--no-auto-launch`，本地模式只接管已运行且通过可执行文件校验的游戏，等待期间保持在线（不会发送云游戏保活 hover）。
 - 使用 `--no-auto-exit` 可禁用长等待自动退游。
 

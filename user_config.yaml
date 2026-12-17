@@ -26,13 +26,17 @@ stash_full_retry_interval: 1800
 notify_webhook_url: ""
 
 # 本地模式（native）启动与退出
+# 推荐以管理员身份运行 DFMAA：启动器需要管理员权限，DFMAA 已提权时启动启动器不会再弹 UAC
 # 本地游戏可执行文件（客户端主程序 .exe）必填：用于校验游戏窗口所属进程，不会直接启动它
+# 已知客户端文件名为 DeltaForceClient-Win64-Shipping.exe；配置其他文件名只会警告，不会拒绝
 local_game_exe_path: ""
 # 启动器路径留空时不会自动启动游戏，只能接管已运行且通过可执行文件校验的游戏窗口
 local_launcher_path: ""
 local_launch_timeout_seconds: 180
 local_exit_timeout_seconds: 30
 local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
+# 启动器 OCR 到这些关键词时，会停止本地启动并提示用户重新登录（不会自动输入账号）
+local_launcher_login_texts: ["登录已失效", "登录失效", "重新登录", "扫码登录", "请登录", "账号登录", "QQ登录", "微信登录"]
 local_exit_confirm_texts: ["确认退出"]
 
 # 远端 Agent（指令包）监听设置

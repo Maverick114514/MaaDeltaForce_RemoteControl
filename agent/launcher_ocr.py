@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import re
 import unicodedata
 from pathlib import Path
@@ -75,6 +76,50 @@ def hits_from_ocr(
     return hits
 
 
+def hits_containing_from_ocr(
+    results: Sequence[Any],
+    keywords: Sequence[str],
+    image_size: tuple[int, int],
+) -> list[TextHit]:
+    """保留规范化文本中包含任一关键词的 OCR 结果，用于识别登录失效等提示。"""
+    normalized_keywords = [
+        _normalize_label(keyword) for keyword in keywords if _normalize_label(keyword)
+    ]
+    if not normalized_keywords:
+        return []
+    image_width, image_height = int(image_size[0]), int(image_size[1])
+    if image_width <= 0 or image_height <= 0:
+        return []
+    hits: list[TextHit] = []
+    for result in results or []:
+        text = _normalize_label(getattr(result, "text", ""))
+        if not text or not any(keyword in text for keyword in normalized_keywords):
+            continue
+        bounds = _box_bounds(getattr(result, "box", None))
+        if bounds is None:
+            continue
+        x, y, width, height = bounds
+        if width <= 0 or height <= 0:
+            continue
+        try:
+            score = float(getattr(result, "score", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        hits.append(
+            TextHit(
+                text=text,
+                x=x,
+                y=y,
+                width=width,
+                height=height,
+                image_width=image_width,
+                image_height=image_height,
+                score=score,
+            )
+        )
+    return hits
+
+
 class MaaTextLocator:
     """使用主程序同一 resource bundle 的独立 Maa Tasker 做窗口 OCR。"""
 
@@ -85,7 +130,16 @@ class MaaTextLocator:
         self._resource: Any = None
         self._hwnd: int | None = None
 
+    def close(self) -> None:
+        """释放 MAA 控制器占用的 DXGI 复制资源，便于窗口变化后重建。"""
+        self._tasker = None
+        self._controller = None
+        self._resource = None
+        self._hwnd = None
+        gc.collect()
+
     def _init_for_window(self, hwnd: int) -> None:
+        self.close()
         from maa.controller import MaaWin32ScreencapMethodEnum, Win32Controller
         from maa.resource import Resource
         from maa.tasker import Tasker
@@ -109,7 +163,22 @@ class MaaTextLocator:
         self._hwnd = int(hwnd)
 
     def locate(self, hwnd: int, labels: Sequence[str]) -> list[TextHit]:
-        if not labels or not self._bundle_root.exists():
+        if not labels:
+            return []
+        return self._locate(
+            hwnd, lambda results, size: hits_from_ocr(results, labels, size)
+        )
+
+    def locate_containing(self, hwnd: int, keywords: Sequence[str]) -> list[TextHit]:
+        if not keywords:
+            return []
+        return self._locate(
+            hwnd,
+            lambda results, size: hits_containing_from_ocr(results, keywords, size),
+        )
+
+    def _locate(self, hwnd: int, matcher: Any) -> list[TextHit]:
+        if not self._bundle_root.exists():
             return []
         try:
             if self._tasker is None or self._hwnd != int(hwnd):
@@ -138,7 +207,7 @@ class MaaTextLocator:
                 recognition = getattr(node, "recognition", None)
                 if recognition is not None:
                     results.extend(getattr(recognition, "all_results", []) or [])
-            return hits_from_ocr(results, labels, (width, height))
+            return matcher(results, (width, height))
         except Exception as exc:  # Maa 失败只影响启动器弹窗识别，不能拖垮任务
             print(f"[LocalGame] 启动器 OCR 识别失败: {exc}", flush=True)
             return []

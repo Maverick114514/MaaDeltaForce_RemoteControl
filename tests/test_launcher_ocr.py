@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
-from agent.launcher_ocr import hits_from_ocr
+from agent.launcher_ocr import MaaTextLocator, hits_containing_from_ocr, hits_from_ocr
 
 
 class LauncherOcrTests(unittest.TestCase):
@@ -51,6 +52,30 @@ class LauncherOcrTests(unittest.TestCase):
             [],
         )
         self.assertEqual(hits_from_ocr(results, [], (1280, 720)), [])
+
+    def test_containing_matches_login_failure_texts(self) -> None:
+        results = [
+            SimpleNamespace(text="登录已失效，请重新登录", box=[10, 20, 300, 40], score=0.9),
+            SimpleNamespace(text="开始游戏", box=[100, 200, 160, 48], score=0.95),
+        ]
+
+        hits = hits_containing_from_ocr(results, ["登录失效", "重新登录"], (1400, 720))
+
+        self.assertEqual([hit.text for hit in hits], ["登录已失效,请重新登录"])
+
+    def test_close_releases_cached_maa_objects(self) -> None:
+        locator = MaaTextLocator(Path("resource"))
+        locator._tasker = object()
+        locator._controller = object()
+        locator._resource = object()
+        locator._hwnd = 501
+
+        locator.close()
+
+        self.assertIsNone(locator._tasker)
+        self.assertIsNone(locator._controller)
+        self.assertIsNone(locator._resource)
+        self.assertIsNone(locator._hwnd)
 
 
 if __name__ == "__main__":

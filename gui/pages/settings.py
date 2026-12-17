@@ -23,6 +23,11 @@ from qfluentwidgets import (
 )
 
 from agent.craft_service import PROJECT_ROOT
+from agent.local_game import (
+    EXPECTED_GAME_EXE_NAME,
+    game_exe_filename_warning,
+    is_running_as_admin,
+)
 from gui.remote_connectivity import RemoteConnectivityResult, RemoteConnectivityWorker
 from gui.state import AppState
 from gui.theme import surface_palette
@@ -40,6 +45,7 @@ class SettingsRowCard(CardWidget):
 
         left = QVBoxLayout()
         left.setSpacing(1)
+        self.left_layout = left
         self.title_lbl = StrongBodyLabel(title, self)
         self.desc_lbl = CaptionLabel(desc, self)
         self.desc_lbl.setWordWrap(True)
@@ -116,6 +122,10 @@ class SettingsPage(ScrollArea):
         self.edit_local_launcher.setPlaceholderText(r"C:\path\to\launcher.exe")
         self.edit_local_launcher.setMinimumWidth(320)
         self.btn_browse_launcher = PushButton(FluentIcon.FOLDER, "浏览", c_launch)
+        self.lbl_admin_hint = CaptionLabel("", c_launch)
+        self.lbl_admin_hint.setWordWrap(True)
+        c_launch.left_layout.addWidget(self.lbl_admin_hint)
+        self._update_admin_hint()
         c_launch.add_control(self.edit_local_launcher)
         c_launch.add_control(self.btn_browse_launcher)
         grp_auto.addSettingCard(c_launch)
@@ -123,13 +133,19 @@ class SettingsPage(ScrollArea):
 
         c_game_exe = SettingsRowCard(
             "本地游戏可执行文件（必填）",
-            "本地模式只接管可执行文件路径与此项一致的游戏窗口进程；只用于校验，不会直接启动游戏",
+            f"本地模式只接管可执行文件路径与此项一致的游戏窗口进程；已知客户端文件名为 {EXPECTED_GAME_EXE_NAME}，"
+            "选择其他文件名只会警告、不会拒绝。只用于校验，不会直接启动游戏",
             container,
         )
         self.edit_local_game_exe = LineEdit(c_game_exe)
-        self.edit_local_game_exe.setPlaceholderText(r"C:\path\to\DeltaForceClient.exe")
+        self.edit_local_game_exe.setPlaceholderText(EXPECTED_GAME_EXE_NAME)
         self.edit_local_game_exe.setMinimumWidth(320)
         self.btn_browse_game_exe = PushButton(FluentIcon.FOLDER, "浏览", c_game_exe)
+        self.lbl_game_exe_warn = CaptionLabel("", c_game_exe)
+        self.lbl_game_exe_warn.setWordWrap(True)
+        self.lbl_game_exe_warn.setStyleSheet("color: #d97706;")
+        self.lbl_game_exe_warn.setVisible(False)
+        c_game_exe.left_layout.addWidget(self.lbl_game_exe_warn)
         c_game_exe.add_control(self.edit_local_game_exe)
         c_game_exe.add_control(self.btn_browse_game_exe)
         grp_auto.addSettingCard(c_game_exe)
@@ -364,6 +380,7 @@ class SettingsPage(ScrollArea):
 
             self.edit_local_launcher.setText(str(ucfg.get("local_launcher_path") or ""))
             self.edit_local_game_exe.setText(str(ucfg.get("local_game_exe_path") or ""))
+            self._update_game_exe_warning()
             self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
             self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
             self.spin_retry.setValue(int(ucfg.get("stash_full_retry_interval") or 1800))
@@ -380,6 +397,7 @@ class SettingsPage(ScrollArea):
         self.edit_local_launcher.editingFinished.connect(self._flush_user_config)
         self.btn_browse_launcher.clicked.connect(self._browse_local_launcher)
         self.edit_local_game_exe.textChanged.connect(self._schedule_user_cfg_save)
+        self.edit_local_game_exe.textChanged.connect(self._update_game_exe_warning)
         self.edit_local_game_exe.editingFinished.connect(self._flush_user_config)
         self.btn_browse_game_exe.clicked.connect(self._browse_local_game_exe)
         self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
@@ -599,6 +617,24 @@ class SettingsPage(ScrollArea):
         if path:
             self.edit_local_game_exe.setText(os.path.normpath(path))
             self._flush_user_config()
+
+    def _update_game_exe_warning(self) -> None:
+        warning = game_exe_filename_warning(self.edit_local_game_exe.text())
+        self.lbl_game_exe_warn.setText(warning or "")
+        self.lbl_game_exe_warn.setVisible(bool(warning))
+
+    def _update_admin_hint(self) -> None:
+        if is_running_as_admin():
+            self.lbl_admin_hint.setText(
+                "当前已以管理员身份运行：本地模式启动启动器时不会额外弹出 UAC。"
+            )
+            self.lbl_admin_hint.setStyleSheet("color: #16a34a;")
+        else:
+            self.lbl_admin_hint.setText(
+                "本地模式推荐以管理员身份运行 DFMAA（当前未以管理员运行）："
+                "启动器需要管理员权限时 Windows 会弹出 UAC；取消将无法启动。"
+            )
+            self.lbl_admin_hint.setStyleSheet("color: #d97706;")
 
     def _flush_user_config(self) -> None:
         if self._loading:
