@@ -4,7 +4,7 @@
 
 - 纯 Java + Android Framework 实现，不依赖 AndroidX / Compose / 第三方 JSON、HTTP 或网络库。
 - 最低 Android 8.0（minSdk 26），compileSdk / targetSdk 36。
-- 应用 ID：`com.dfmaa.remote`；版本：`1.0.0`。
+- 应用 ID：`com.dfmaa.remote`；版本：`1.0.0`。启动图标使用原项目品牌 Logo（`resource/image/brand/maadf-logo-512.png`），包含传统 PNG 图标与 Android 自适应图标。
 
 ## 功能
 
@@ -88,6 +88,9 @@ cd android
 gradle assembleDebug
 # 或同时跑静态检查
 gradle lintDebug assembleDebug
+
+# 配置发布签名后构建 release
+gradle assembleRelease
 ```
 
 Windows 下请确保 `JAVA_HOME` 指向 JDK 17，例如：
@@ -103,21 +106,46 @@ gradle assembleDebug
 
 ```text
 android/app/build/outputs/apk/debug/app-debug.apk
+android/app/build/outputs/apk/release/app-release.apk
 ```
 
 安装到已连接的手机/模拟器：
 
 ```bash
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r android/app/build/outputs/apk/release/app-release.apk
 ```
 
-当前提供 debug 签名构建，适合自用安装；正式发布到应用商店需要自行配置 release 签名。项目有意不引入 AndroidX 或 Play Services，方便在无 Google 服务的手机上运行。
+### Release 签名
+
+`assembleRelease` 会读取被 `.gitignore` 忽略的 `android/keystore.properties`（路径相对于 `android/`）：
+
+```properties
+storeFile=keystore/dfmaa-release.jks
+storePassword=你的密钥库密码
+keyAlias=dfmaa
+keyPassword=你的密钥密码
+```
+
+可用 JDK 17 的 `keytool` 生成自己的密钥库（请把密码换成自己的强密码，并备份好密钥库和密码）：
+
+```bash
+# 在 android/ 目录下执行
+mkdir -p keystore
+keytool -genkeypair -keystore keystore/dfmaa-release.jks -storetype PKCS12 \
+  -alias dfmaa -keyalg RSA -keysize 4096 -validity 10000 \
+  -dname "CN=DFMAA Remote, OU=Personal, O=DFMAA, L=Local, ST=Local, C=CN"
+```
+
+- 配置了 `keystore.properties` 时，`app-release.apk` 已签名，可直接安装；未配置时 Gradle 只会生成 `app-release-unsigned.apk`，它无法直接安装。
+- 不要提交 `keystore.properties`、`keystore/` 或 `*.jks`；当前 `.gitignore` 已忽略这些文件。更换签名密钥后需要先卸载旧版本才能覆盖安装（debug 与 release 签名不同也不能互相覆盖）。
+- 当前 release 未启用代码混淆/压缩；项目有意不引入 AndroidX 或 Play Services，方便在无 Google 服务的手机上运行。
 
 ## 网络与测试提示
 
 - 模拟器访问宿主机上的 Agent 时，可用 `adb reverse tcp:8765 tcp:8765` 把手机的 `127.0.0.1:8765` 转发到宿主机回环端口，再在 App 中填写 `http://127.0.0.1:8765`（回环 HTTP 允许）。
 - 自签 HTTPS 证书可直接给 Agent 配置 TLS 证书与私钥，然后把签发该证书的 CA PEM 导入 App；不要使用关闭证书校验的方式。
-- 本仓库的 Android CI 未包含在 `tools/ci_verify.py` 中；本地验证命令为 `gradle lintDebug assembleDebug`。
+- 本仓库的 Android CI 未包含在 `tools/ci_verify.py` 中；本地验证命令为 `gradle lintDebug assembleDebug`，发布前可再运行 `gradle lintRelease assembleRelease`。
 
 ## 不在本 App 范围内
 
