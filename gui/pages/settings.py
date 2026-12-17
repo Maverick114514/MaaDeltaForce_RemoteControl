@@ -158,6 +158,58 @@ class SettingsPage(ScrollArea):
 
         layout.addWidget(grp_auto)
 
+        # === Group 1b: Remote Agent ===
+        grp_remote = SettingCardGroup("远端 Agent（指令包）", container)
+
+        c_run_mode = SettingsRowCard(
+            "运行方式",
+            "本地 / 云游戏使用本机控制器；远端 Agent 通过受控指令包让远端电脑执行任务，本机只显示回执与日志，不显示远端画面",
+            container,
+        )
+        self.combo_run_mode = ComboBox(c_run_mode)
+        self.combo_run_mode.addItems(["本地 / 云游戏（本机运行）", "远端 Agent（指令包）"])
+        self.combo_run_mode.setFixedWidth(230)
+        c_run_mode.add_control(self.combo_run_mode)
+        grp_remote.addSettingCard(c_run_mode)
+        self._cards.append(c_run_mode)
+
+        c_remote_url = SettingsRowCard(
+            "远端 Agent 地址",
+            "例：https://穿透入口 或 http://127.0.0.1:8765；只接受 https，或指向回环地址的 http",
+            container,
+        )
+        self.edit_remote_url = LineEdit(c_remote_url)
+        self.edit_remote_url.setPlaceholderText("https://你的穿透入口 或 http://127.0.0.1:8765")
+        self.edit_remote_url.setMinimumWidth(320)
+        c_remote_url.add_control(self.edit_remote_url)
+        grp_remote.addSettingCard(c_remote_url)
+        self._cards.append(c_remote_url)
+
+        c_remote_ca = SettingsRowCard(
+            "远端 Agent 根证书（可选）",
+            "自签名或内网 CA 的 PEM 证书文件；留空使用系统默认证书校验（仍强制校验主机名）",
+            container,
+        )
+        self.edit_remote_ca = LineEdit(c_remote_ca)
+        self.edit_remote_ca.setPlaceholderText(r"C:\path\to\ca.pem")
+        self.edit_remote_ca.setMinimumWidth(300)
+        self.btn_browse_remote_ca = PushButton(FluentIcon.FOLDER, "浏览", c_remote_ca)
+        c_remote_ca.add_control(self.edit_remote_ca)
+        c_remote_ca.add_control(self.btn_browse_remote_ca)
+        grp_remote.addSettingCard(c_remote_ca)
+        self._cards.append(c_remote_ca)
+
+        c_remote_token = SettingsRowCard(
+            "远端 Agent 令牌",
+            "只从启动 GUI 的环境变量 DFMAA_AGENT_TOKEN 读取（至少 24 个字符），不保存在设置文件，也不在界面显示",
+            container,
+        )
+        c_remote_token.add_control(CaptionLabel("环境变量 DFMAA_AGENT_TOKEN", c_remote_token))
+        grp_remote.addSettingCard(c_remote_token)
+        self._cards.append(c_remote_token)
+
+        layout.addWidget(grp_remote)
+
         # === Group 2: Stash Alert Notification (Plan A) ===
         grp_notify = SettingCardGroup("满仓告警通知（安全方案 A · 绝不自动售卖）", container)
 
@@ -240,6 +292,11 @@ class SettingsPage(ScrollArea):
         self._cdp_timer.setInterval(350)
         self._cdp_timer.timeout.connect(self._flush_cdp_port)
 
+        self._remote_timer = QTimer(self)
+        self._remote_timer.setSingleShot(True)
+        self._remote_timer.setInterval(400)
+        self._remote_timer.timeout.connect(self._flush_remote_gui_settings)
+
         self._hint_reset_timer = QTimer(self)
         self._hint_reset_timer.setSingleShot(True)
         self._hint_reset_timer.setInterval(2000)
@@ -269,6 +326,11 @@ class SettingsPage(ScrollArea):
             self.chk_auto_update.setChecked(bool(gs.get("auto_check_update", True)))
             self.combo_mirror.setCurrentIndex(1 if str(gs.get("update_mirror_mode", "auto")) == "direct" else 0)
 
+            self.combo_run_mode.setCurrentIndex(1 if str(gs.get("run_mode", "local")) == "remote" else 0)
+            self.edit_remote_url.setText(str(gs.get("remote_agent_url") or ""))
+            self.edit_remote_ca.setText(str(gs.get("remote_agent_ca_file") or ""))
+            self._update_remote_controls_enabled()
+
             self.edit_local_launcher.setText(str(ucfg.get("local_launcher_path") or ""))
             self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
             self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
@@ -291,6 +353,13 @@ class SettingsPage(ScrollArea):
         self.edit_webhook.textChanged.connect(self._schedule_user_cfg_save)
         self.edit_webhook.editingFinished.connect(self._flush_user_config)
         self.btn_test_wh.clicked.connect(lambda: self.state.test_webhook(self.edit_webhook.text()))
+
+        self.combo_run_mode.currentIndexChanged.connect(self._on_run_mode_selected)
+        self.edit_remote_url.textChanged.connect(self._schedule_remote_save)
+        self.edit_remote_url.editingFinished.connect(self._flush_remote_gui_settings)
+        self.edit_remote_ca.textChanged.connect(self._schedule_remote_save)
+        self.edit_remote_ca.editingFinished.connect(self._flush_remote_gui_settings)
+        self.btn_browse_remote_ca.clicked.connect(self._browse_remote_ca)
 
         self.combo_theme.currentIndexChanged.connect(self._on_theme_selected)
         self.combo_close_action.currentIndexChanged.connect(self._on_close_action_selected)
@@ -336,6 +405,54 @@ class SettingsPage(ScrollArea):
         if self._loading:
             return
         self._cdp_timer.start()
+
+    def _update_remote_controls_enabled(self) -> None:
+        remote = self.combo_run_mode.currentIndex() == 1
+        self.edit_remote_url.setEnabled(remote)
+        self.edit_remote_ca.setEnabled(remote)
+        self.btn_browse_remote_ca.setEnabled(remote)
+
+    def _on_run_mode_selected(self, idx: int) -> None:
+        if self._loading:
+            return
+        mode = "remote" if idx == 1 else "local"
+        self.state.save_gui_settings({"run_mode": mode})
+        self._update_remote_controls_enabled()
+        self._mark_saved()
+
+    def _schedule_remote_save(self, *_args) -> None:
+        if self._loading:
+            return
+        self._remote_timer.start()
+
+    def _flush_remote_gui_settings(self) -> None:
+        if self._loading:
+            return
+        self._remote_timer.stop()
+        self.state.save_gui_settings(
+            {
+                "remote_agent_url": self.edit_remote_url.text().strip(),
+                "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
+            }
+        )
+        self._mark_saved()
+
+    def _browse_remote_ca(self) -> None:
+        current = self.edit_remote_ca.text().strip()
+        start_dir = str(PROJECT_ROOT)
+        if current:
+            parent = os.path.dirname(current)
+            if parent and os.path.isdir(parent):
+                start_dir = parent
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择远端 Agent 根证书",
+            start_dir,
+            "证书文件 (*.pem *.crt *.cer);;所有文件 (*)",
+        )
+        if path:
+            self.edit_remote_ca.setText(os.path.normpath(path))
+            self._flush_remote_gui_settings()
 
     def _flush_cdp_port(self) -> None:
         if self._loading:

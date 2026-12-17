@@ -395,17 +395,22 @@ class MainWindow(MSFluentWindow):
             2500,
         )
 
+    def _handle_running_tasks_for_exit(self) -> None:
+        # 关闭 GUI 只取消本地轮询/等待，不向远端发送 stop_job；本地/云任务保持原停止逻辑。
+        if getattr(self.state, "_remote_worker", None) is not None or getattr(self.state, "_remote_unknown", False):
+            self.state.cancel_remote_monitoring()
+        elif self.state.is_running:
+            self.state.stop_maa_task()
+
     def _quit_app(self) -> None:
         self._force_quit = True
-        if self.state.is_running:
-            self.state.stop_maa_task()
+        self._handle_running_tasks_for_exit()
         self.tray_icon.hide()
         QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._force_quit:
-            if self.state.is_running:
-                self.state.stop_maa_task()
+            self._handle_running_tasks_for_exit()
             self.tray_icon.hide()
             super().closeEvent(event)
             return
@@ -429,7 +434,6 @@ class MainWindow(MSFluentWindow):
             self._minimize_to_tray()
             return
 
-        if self.state.is_running:
-            self.state.stop_maa_task()
+        self._handle_running_tasks_for_exit()
         self.tray_icon.hide()
         super().closeEvent(event)

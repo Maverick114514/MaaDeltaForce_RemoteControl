@@ -287,6 +287,16 @@ class DashboardPage(ScrollArea):
         tb_layout.addWidget(self.btn_snap)
         layout.addWidget(toolbar_card)
 
+        # Remote Agent status / connection row (hidden in local mode)
+        self.remote_status_lbl = CaptionLabel("", container)
+        self.remote_status_lbl.setWordWrap(True)
+        self.remote_status_lbl.setVisible(False)
+        layout.addWidget(self.remote_status_lbl)
+        self.remote_connection_lbl = CaptionLabel("", container)
+        self.remote_connection_lbl.setWordWrap(True)
+        self.remote_connection_lbl.setVisible(False)
+        layout.addWidget(self.remote_connection_lbl)
+
         # 4. 4-Bench Live Row (1x4 sleek KPI strip)
         sec_hdr = QHBoxLayout()
         sec_hdr.addWidget(StrongBodyLabel("特勤处制造台状态", container))
@@ -383,9 +393,10 @@ class DashboardPage(ScrollArea):
         self._sync_controls_from_settings()
         self._refresh_benches()
         self._refresh_stash_alert(self.state.stash_alert)
-        cap = self.state._latest_capture_path()
-        if cap.is_file():
-            self._update_preview(str(cap))
+        if not self._is_remote_mode():
+            cap = self.state._latest_capture_path()
+            if cap.is_file():
+                self._update_preview(str(cap))
 
     def _connect_signals(self) -> None:
         self.btn_loop.clicked.connect(self._on_start_loop)
@@ -406,6 +417,8 @@ class DashboardPage(ScrollArea):
         self.combo_preview_interval.currentIndexChanged.connect(self._on_preview_preset_changed)
 
         self.state.task_state_changed.connect(self._on_task_state_changed)
+        self.state.remote_status_changed.connect(self._on_remote_status_changed)
+        self.state.remote_connection_changed.connect(self._on_remote_connection_changed)
         self.state.benches_updated.connect(self._refresh_benches)
         self.state.profit_plan_updated.connect(lambda _: self._refresh_benches())
         self.state.stash_alert_updated.connect(self._refresh_stash_alert)
@@ -419,6 +432,8 @@ class DashboardPage(ScrollArea):
         self.hero_sub.setStyleSheet(f"color: {pal['muted']};")
         self.snapshot_hint.setStyleSheet(f"color: {pal['muted']};")
         self.preview_meta.setStyleSheet(f"color: {pal['muted']};")
+        self.remote_status_lbl.setStyleSheet(f"color: {pal['muted']};")
+        self.remote_connection_lbl.setStyleSheet(f"color: {pal['muted']};")
         self.preview_label.setStyleSheet(
             f"background-color: {pal['subtle_bg']};"
             f"border: 1px solid {pal['subtle_border']};"
@@ -461,7 +476,12 @@ class DashboardPage(ScrollArea):
         self.combo_preview_interval.setEnabled(auto_pv)
         self.combo_preview_interval.blockSignals(False)
 
-        if self.state.is_release_mode:
+        if self._is_remote_mode():
+            self.env_badge.setText("远端 Agent · 指令包")
+            self.env_badge.setStyleSheet(
+                badge_stylesheet("rgba(167, 139, 250, 0.16)", "#C4B5FD", "rgba(167, 139, 250, 0.35)")
+            )
+        elif self.state.is_release_mode:
             ctrl = str(self.state.gui_settings.get("controller", "auto"))
             badge_txt = f"v{self.state.app_version} · 本地客户端" if ctrl == "native" else f"v{self.state.app_version} · 后台云游戏"
             self.env_badge.setText(badge_txt)
@@ -478,6 +498,73 @@ class DashboardPage(ScrollArea):
             self.env_badge.setStyleSheet(
                 badge_stylesheet("rgba(16, 185, 129, 0.16)", "#34D399", "rgba(16, 185, 129, 0.35)")
             )
+
+        self._apply_remote_mode_ui()
+
+    def _is_remote_mode(self) -> bool:
+        run_mode = getattr(self.state, "_run_mode", None)
+        if callable(run_mode):
+            return run_mode() == "remote"
+        return str(self.state.gui_settings.get("run_mode", "local")) == "remote"
+
+    def _apply_remote_mode_ui(self) -> None:
+        remote = self._is_remote_mode()
+        self.remote_status_lbl.setVisible(remote)
+        self.remote_connection_lbl.setVisible(remote)
+        self.chk_auto_preview.setEnabled(not remote)
+        self.btn_pv_refresh.setEnabled(not remote)
+        self.btn_snap.setEnabled(not remote)
+        self.btn_shell.setEnabled(not remote and not self.state.is_running)
+        self.btn_exit_cloud.setEnabled(not remote and not self.state.is_running)
+        if remote:
+            self.combo_preview_interval.setEnabled(False)
+            self._clear_preview_for_remote()
+            status = ""
+            compose = getattr(self.state, "_compose_remote_status", None)
+            if callable(compose):
+                status = compose()
+            self._on_remote_status_changed(status)
+            conn_text = str(getattr(self.state, "_remote_connection_text", "") or "")
+            connected = not conn_text
+            self._on_remote_connection_changed(connected, conn_text)
+        else:
+            auto_pv = bool(self.state.gui_settings.get("preview_auto_refresh", False))
+            self.combo_preview_interval.setEnabled(auto_pv)
+            if self._last_pixmap is None:
+                cap = self.state._latest_capture_path()
+                if cap.is_file():
+                    self._update_preview(str(cap))
+        # 切换运行方式后重新同步一次任务按钮/运行徽标，避免把远端模式的禁用状态带回本地模式。
+        self._on_task_state_changed(self.state.is_running, self.state._current_task_label)
+
+    def _clear_preview_for_remote(self) -> None:
+        self._last_pixmap = None
+        self._last_pixmap_path = ""
+        self.preview_label.setPixmap(QPixmap())
+        self.preview_label.setText("远端模式：不显示本机截图预览")
+        self.preview_meta.setText("远端 Agent")
+
+    def _on_remote_status_changed(self, text: str) -> None:
+        if not self._is_remote_mode():
+            self.remote_status_lbl.setVisible(False)
+            return
+        self.remote_status_lbl.setVisible(True)
+        value = str(text or "").strip()
+        self.remote_status_lbl.setText(f"远端状态：{value or '空闲'}")
+
+    def _on_remote_connection_changed(self, connected: bool, text: str) -> None:
+        if not self._is_remote_mode():
+            self.remote_connection_lbl.setVisible(False)
+            return
+        self.remote_connection_lbl.setVisible(True)
+        detail = str(text or "").strip()
+        if connected:
+            self.remote_connection_lbl.setText(f"远端连接：{detail or '已连接'}")
+            pal = surface_palette()
+            self.remote_connection_lbl.setStyleSheet(f"color: {pal['muted']};")
+        else:
+            self.remote_connection_lbl.setText(f"远端连接：失联 - {detail or '远端失联，任务可能仍在运行'}")
+            self.remote_connection_lbl.setStyleSheet("color: #F59E0B; font-weight: 600;")
 
     def _on_env_changed(self, idx: int) -> None:
         self.state.save_gui_settings({"env": "dev" if idx == 1 else "prod"})
@@ -523,6 +610,11 @@ class DashboardPage(ScrollArea):
         self.btn_exit_cloud.setEnabled(not running)
         self.btn_stop.setEnabled(running)
 
+        if self._is_remote_mode():
+            # 远端模式只保留远端指令入口；不使用本机外壳、本机退出云游戏或本机截图。
+            self.btn_shell.setEnabled(False)
+            self.btn_exit_cloud.setEnabled(False)
+            self.btn_snap.setEnabled(False)
         if running:
             self.run_badge.setText(f"● 运行中 · {label}")
             self.run_badge.setStyleSheet(
@@ -575,6 +667,8 @@ class DashboardPage(ScrollArea):
         self.preview_meta.setText(timestamp_text)
 
     def _update_preview(self, image_path: str) -> None:
+        if self._is_remote_mode():
+            return
         p = Path(image_path)
         if not p.is_file():
             return
@@ -586,6 +680,8 @@ class DashboardPage(ScrollArea):
         self._render_pixmap(pix, f"更新于 {mtime}")
 
     def _update_preview_image(self, image: QImage) -> None:
+        if self._is_remote_mode():
+            return
         if image is None or image.isNull():
             return
         pix = QPixmap.fromImage(image)
@@ -594,6 +690,8 @@ class DashboardPage(ScrollArea):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if self._is_remote_mode():
+            return
         if self._last_pixmap is not None:
             QTimer.singleShot(50, lambda: self._render_pixmap(self._last_pixmap, self.preview_meta.text()))
         elif self._last_pixmap_path:
@@ -601,6 +699,8 @@ class DashboardPage(ScrollArea):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if self._is_remote_mode():
+            return
         if self._last_pixmap is not None:
             self._render_pixmap(self._last_pixmap, self.preview_meta.text())
         elif self._last_pixmap_path:
