@@ -19,9 +19,11 @@ from qfluentwidgets import (
     SubtitleLabel,
     SwitchButton,
     TitleLabel,
+    isDarkTheme,
 )
 
 from agent.craft_service import PROJECT_ROOT
+from gui.remote_connectivity import RemoteConnectivityResult, RemoteConnectivityWorker
 from gui.state import AppState
 from gui.theme import surface_palette
 
@@ -222,6 +224,20 @@ class SettingsPage(ScrollArea):
         grp_remote.addSettingCard(c_remote_token)
         self._cards.append(c_remote_token)
 
+        c_remote_test = SettingsRowCard(
+            "连通性测试",
+            "向远端 Agent 发送 ping，校验地址、TLS、令牌和 Agent 状态；不会启动任务，也不会修改游戏配置",
+            container,
+        )
+        self.lbl_remote_test = CaptionLabel("尚未测试", c_remote_test)
+        self.lbl_remote_test.setWordWrap(True)
+        self.lbl_remote_test.setMaximumWidth(380)
+        self.btn_test_remote = PushButton(FluentIcon.SYNC, "测试连通性", c_remote_test)
+        c_remote_test.add_control(self.lbl_remote_test)
+        c_remote_test.add_control(self.btn_test_remote)
+        grp_remote.addSettingCard(c_remote_test)
+        self._cards.append(c_remote_test)
+
         layout.addWidget(grp_remote)
 
         # === Group 2: Stash Alert Notification (Plan A) ===
@@ -296,6 +312,7 @@ class SettingsPage(ScrollArea):
         layout.addStretch(1)
 
         self._loading = False
+        self._remote_test_worker: RemoteConnectivityWorker | None = None
         self._user_cfg_timer = QTimer(self)
         self._user_cfg_timer.setSingleShot(True)
         self._user_cfg_timer.setInterval(400)
@@ -378,6 +395,7 @@ class SettingsPage(ScrollArea):
         self.edit_remote_ca.textChanged.connect(self._schedule_remote_save)
         self.edit_remote_ca.editingFinished.connect(self._flush_remote_gui_settings)
         self.btn_browse_remote_ca.clicked.connect(self._browse_remote_ca)
+        self.btn_test_remote.clicked.connect(self._test_remote_connection)
 
         self.combo_theme.currentIndexChanged.connect(self._on_theme_selected)
         self.combo_close_action.currentIndexChanged.connect(self._on_close_action_selected)
@@ -429,6 +447,13 @@ class SettingsPage(ScrollArea):
         self.edit_remote_url.setEnabled(remote)
         self.edit_remote_ca.setEnabled(remote)
         self.btn_browse_remote_ca.setEnabled(remote)
+        self.btn_test_remote.setEnabled(remote and self._remote_test_worker is None)
+        if not remote:
+            if self._remote_test_worker is None:
+                self.lbl_remote_test.setText("切换到远端模式后可测试连通性")
+                self.lbl_remote_test.setStyleSheet("")
+        elif self.lbl_remote_test.text().startswith("切换到远端模式后"):
+            self.lbl_remote_test.setText("尚未测试")
 
     def _on_run_mode_selected(self, idx: int) -> None:
         if self._loading:
@@ -454,6 +479,58 @@ class SettingsPage(ScrollArea):
             }
         )
         self._mark_saved()
+
+    def _test_remote_connection(self) -> None:
+        if self._remote_test_worker is not None:
+            return
+        self._flush_remote_gui_settings()
+        settings = dict(self.state.gui_settings)
+        settings.update(
+            {
+                "run_mode": "remote",
+                "remote_agent_url": self.edit_remote_url.text().strip(),
+                "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
+            }
+        )
+        worker = RemoteConnectivityWorker(settings, parent=self)
+        worker.result_ready.connect(self._on_remote_test_result)
+        worker.finished.connect(self._on_remote_test_finished)
+        self._remote_test_worker = worker
+        self.btn_test_remote.setEnabled(False)
+        self.lbl_remote_test.setText("正在测试远端连通性…")
+        self.lbl_remote_test.setStyleSheet("")
+        worker.start()
+
+    def _on_remote_test_result(self, result: object) -> None:
+        if isinstance(result, RemoteConnectivityResult):
+            ok = result.ok
+            text = result.message
+        else:
+            ok = False
+            text = "测试返回了无效结果"
+        self.lbl_remote_test.setText(text)
+        if ok:
+            color = "#34D399" if isDarkTheme() else "#047857"
+        else:
+            color = "#F87171" if isDarkTheme() else "#B91C1C"
+        self.lbl_remote_test.setStyleSheet(f"color: {color}; font-weight: 600;")
+
+    def _on_remote_test_finished(self) -> None:
+        worker = self._remote_test_worker
+        self._remote_test_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self._update_remote_controls_enabled()
+
+    def shutdown_connectivity_test(self) -> None:
+        """应用退出前等待进行中的 ping 结束，避免销毁运行中的 QThread。"""
+        worker = self._remote_test_worker
+        if worker is None:
+            return
+        self._remote_test_worker = None
+        if worker.isRunning():
+            worker.wait(11000)
+        worker.deleteLater()
 
     def _browse_remote_ca(self) -> None:
         current = self.edit_remote_ca.text().strip()

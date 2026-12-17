@@ -396,6 +396,10 @@ class MainWindow(MSFluentWindow):
         )
 
     def _handle_running_tasks_for_exit(self) -> None:
+        # 退出前结束仍有界的连通性测试请求，避免销毁运行中的测试线程。
+        shutdown_test = getattr(self.settings_page, "shutdown_connectivity_test", None)
+        if callable(shutdown_test):
+            shutdown_test()
         # 关闭 GUI 只取消本地轮询/等待，不向远端发送 stop_job；本地/云任务保持原停止逻辑。
         if getattr(self.state, "_remote_worker", None) is not None or getattr(self.state, "_remote_unknown", False):
             self.state.cancel_remote_monitoring()
