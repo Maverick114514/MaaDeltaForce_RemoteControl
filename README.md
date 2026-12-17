@@ -159,6 +159,143 @@ local_exit_confirm_texts: ["确认退出"]
 
 ---
 
+## 🌐 远端 Agent（指令包）
+
+当游戏运行在家里另一台 Windows 电脑上时，不需要截取远程桌面画面，也不需要在本项目里实现 NAT 穿透：远端运行一个常驻的 **Agent**，本地 GUI 或 `remote_ctl.py` 通过加密隧道（例如 SSH 端口转发、Tailscale 等组网工具）把受控的 JSON 指令包发给它。Agent 只接受白名单任务参数，并在远端启动 `maa_runner.py --controller native`，由远端 runner 负责启动器 OCR、游戏窗口绑定、Alt+F4 退游与到点唤醒。
+
+```text
+本地 GUI / remote_ctl.py
+        │  HTTPS（或经 SSH/Tailscale 隧道转发的回环 HTTP）
+        ▼
+远端 remote_agent.py（指令包鉴权 + 任务快照 + 日志/状态回执）
+        ▼
+远端 maa_runner.py --controller native
+        ▼
+远端启动器（OCR 点击开始）→ 三角洲行动游戏窗口
+```
+
+- **桌面会话要求**：Agent 必须运行在远端**已登录并解锁的交互式桌面会话**中，不能作为 Windows 服务运行；否则启动器/游戏无法出现在可交互桌面上。
+- **远端启动器配置**：远端 `user_config.yaml` 必须像本地模式一样配置 `local_launcher_path`，Agent 才能启动游戏；留空时只能接管远端已经运行的游戏窗口。游戏启动、退出、唤醒只由远端 runner 完成，Agent 只管理本次 runner 子进程。
+- **不传屏幕**：任务运行期间不传屏幕、不做远程桌面控制、不回传远端 `benches/`、`profit_plan` 等文件。首版不包含“远程桌面软件窗口截图”模式。
+- **版本一致**：`config.yaml` 是随代码发布的物品目录，不随指令包发送；本地与远端需使用同一版本的代码与配置目录。
+
+### 1. 启动远端 Agent
+
+在远端仓库根目录设置令牌（**至少 24 个字符**）后启动：
+
+```powershell
+# PowerShell
+$env:DFMAA_AGENT_TOKEN = "请替换为至少24字符的随机令牌"
+.\.venv\Scripts\python.exe remote_agent.py
+# 可选：指定配置文件与任务快照目录
+# .\.venv\Scripts\python.exe remote_agent.py --config .\user_config.yaml --state-dir .\debug\remote_agent
+```
+
+```bash
+# bash
+export DFMAA_AGENT_TOKEN='请替换为至少24字符的随机令牌'
+.venv/bin/python remote_agent.py
+```
+
+- 令牌只从环境变量 `DFMAA_AGENT_TOKEN` 读取，不写入 `user_config.yaml`、命令行参数、日志或响应。缺失或短于 24 个字符时 Agent 拒绝启动。
+- 监听设置位于远端 `user_config.yaml`：
+
+```yaml
+remote_agent_host: "127.0.0.1"   # 默认只监听回环地址
+remote_agent_port: 8765
+remote_agent_tls_cert: ""        # 非回环监听必须同时配置证书与私钥
+remote_agent_tls_key: ""
+```
+
+- 非回环监听必须同时配置 `remote_agent_tls_cert` 与 `remote_agent_tls_key`，否则拒绝启动；**没有加密隧道时不要把 Agent 端口直接暴露到公网**。推荐保持回环监听，用 SSH 隧道或 Tailscale 等提供加密入口：
+
+```bash
+# SSH 本地端口转发：在本机执行，之后本地访问 http://127.0.0.1:8765
+ssh -N -L 8765:127.0.0.1:8765 user@remote-host
+```
+
+使用 Tailscale 时，可通过 `tailscale serve` 以 HTTPS 暴露仅自己 tailnet 可访问的入口，或使用 Tailscale SSH 建立隧道（参考 [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve) 与 [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh)）。经隧道访问时，本地 `--url` 填隧道后的地址，而不是远端内网 IP。
+
+### 2. 使用 `remote_ctl.py` 控制
+
+令牌同样通过环境变量提供，`--url` 必填，全局选项写在子命令之前：
+
+```powershell
+$env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
+
+# 检查连通性
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 ping
+
+# 下发任务（默认读取仓库根目录 user_config.yaml，可用 --config 指定）
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 start `
+    --task BlackSiteCraftLoopEntry --env prod --level all --loop `
+    --request-id my-task-001
+
+# 查看状态、日志与停止
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 status
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 logs --tail 200
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 stop
+```
+
+- 其他常用参数：`--token-env` 指定保存令牌的环境变量名（默认 `DFMAA_AGENT_TOKEN`）；`--ca-file` 指定自签名证书的 CA 文件；`--timeout` 请求超时秒数（默认 10）。`start` 还接受 `--no-auto-exit`、`--no-auto-launch`、`--dry-run`、`--profit` 等白名单开关，完整列表见 `remote_ctl.py --help`。
+- **幂等重试**：`start` 会在发送前把最终 `request_id` 输出到 stderr。网络超时等不确定失败时，使用同一编号重试不会重复启动任务：
+
+```powershell
+.\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 start --request-id my-task-001
+```
+
+- `stop` 只请求停止**本次 runner 子进程**（先发送 CTRL_BREAK_EVENT，等待 15 秒仍未退出才对本次子进程执行 terminate），不会按进程名结束游戏、启动器或反作弊服务，也不等于关闭游戏或退出登录。长等待期间的退游/唤醒仍沿用远端 `user_config.yaml` 中的本地模式配置。
+
+### 3. 本地任务配置如何下发
+
+`remote_ctl.py start` 默认读取**本地**仓库根目录的 `user_config.yaml`（`--config` 可覆盖路径；该路径本身不会进入指令包），只提取以下 10 个任务配置键作为 `task_config`：
+
+```yaml
+tech:
+work:
+medical:
+armor:
+auto_exit_cloud_on_wait:
+cloud_exit_min_wait:
+cloud_wake_lead_seconds:
+cloud_keepalive_interval:
+stash_full_retry_interval:
+notify_webhook_url:
+```
+
+指令包同时携带 `config_version: 1`；任务入口、环境、等级和布尔运行选项来自 CLI 参数。远端收到后：
+
+1. 严格校验任务配置的键集合、类型与范围；
+2. 用请求里的 `task_config` 覆盖远端**基础配置**中的同名键，保留远端自己的 `local_*`、`remote_agent_*` 等机器相关配置；
+3. 写入本次任务独立的快照 `debug/remote_agent/jobs/<job_id>/user_config.yaml`，并通过环境变量 `DFMAA_USER_CONFIG` 交给 runner；
+4. 不修改远端的基础 `user_config.yaml`，也不把结果回写本地；`config.yaml` 不发送也不合并。
+
+因此队列变化只影响本次任务快照。`status`/`logs` 不返回快照内容；需要清理历史快照时，停止 Agent 后删除 `debug/remote_agent/jobs` 即可。
+
+### 4. 本地 GUI 使用远端 Agent
+
+在 GUI 设置页的「远端 Agent」分组中把运行方式选为「远端 Agent」，填写隧道后的 **Agent URL** 与可选的 **CA 文件**并保存。启动 GUI 的同一终端需先设置 `DFMAA_AGENT_TOKEN`：
+
+```powershell
+$env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
+.\.venv\Scripts\python.exe gui_app.py
+```
+
+- 远端模式下，任务按钮会下发同一份任务配置快照；状态文字来自远端回执（运行中、正在连接、停止中、已完成、已停止、失败），日志经轮询增量显示。令牌只从环境变量读取，不写入 `gui_settings.json`、磁盘或日志。
+- 日志通过 `get_logs` 的 `seq`/`since_seq` 游标增量拉取；若远端提示某段日志已被截断或不可用（例如 Agent 重启后），界面会显示“日志不完整/远端日志不可用”提示，而不会把空日志当成没有输出。
+- 与远端失联时界面会提示“**远端失联，任务可能仍在运行**”并持续重试连接；恢复后从原游标继续拉取日志。在确认远端状态前，不要重复启动新任务。
+- 远端模式不使用本机的 `controller`、`cdp_port` 与屏幕预览，也不读取或回传远端收益/工作台文件；仪表盘不显示本机截图预览。
+- **关闭 GUI 窗口或停止监视只取消本地轮询，不会停止远端任务**；需要停止请点击停止按钮或执行 `remote_ctl.py ... stop`。停止按钮会请求远端停止并等待真实终态，只有远端返回 `stopped` 才显示“已停止”。
+
+### 5. 安全与边界
+
+- 没有加密隧道时不要把 `remote_agent_port` 暴露到公网；非回环监听必须启用 TLS。客户端拒绝非回环明文 HTTP。
+- Agent 只允许启动白名单任务入口，不接受任意命令、可执行路径、脚本、控制器类型或额外 runner 参数。
+- 运行中同一时间只接受一个任务；不同的 `request_id` 在忙碌时返回冲突，不启动第二个 runner。
+- 远程桌面软件窗口模式、多设备批量管理、服务器主动推送与离线队列不在本计划范围内。
+
+---
+
 ## ⚠️ 免责声明与风险提示
 
 > [!Note]
@@ -208,6 +345,8 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ├── gui_app.py                  # Windows 11 Fluent GUI 主入口
 ├── maa_runner.py               # MaaFramework 命令行任务运行器
 ├── launch_cloud_shell.py       # WebView2 云游戏外壳启动器（支持 prod/dev 隔离）
+├── remote_agent.py             # 远端 Agent 入口（受控指令包服务）
+├── remote_ctl.py               # 远端 Agent 控制 CLI
 ├── capture_screen.py           # 后台截图与 PP-OCRv6 坐标诊断工具
 ├── cdp_controller.py           # CDP 远程调试控制器（dev 环境使用）
 ├── fetch_crafting_profits.py   # moligod.com 特勤处实时行情拉取模块
