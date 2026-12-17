@@ -9,7 +9,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
 from agent.remote_protocol import DEFAULT_TASK_CONFIG
@@ -95,11 +95,20 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.dialogs.append(dialog)
         return dialog
 
-    def test_large_scrolling_dialog_disables_expensive_window_shadow_effect(self):
+    def test_large_scrolling_dialog_uses_opaque_native_window_without_fullscreen_overlay(self):
+        from PySide6.QtWidgets import QDialog
+
         dialog = self._dialog()
-        # MessageBoxBase 默认挂整窗 QGraphicsDropShadowEffect；大滚动弹窗里它会让
-        # 每次滚动都重绘整窗阴影，必须保持禁用。
+        # 不使用 MessageBoxBase：避免全屏透明遮罩、整窗 QGraphicsDropShadowEffect
+        # 以及 showEvent 给整个全屏窗口挂 QGraphicsOpacityEffect 的淡入动画。
+        self.assertIsInstance(dialog, QDialog)
         self.assertIsNone(dialog.widget.graphicsEffect())
+        self.assertFalse(dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        self.assertFalse(bool(dialog.windowFlags() & Qt.WindowType.FramelessWindowHint))
+        from qfluentwidgets import SmoothMode
+
+        delegate = dialog.scroll.scrollDelagate.verticalSmoothScroll
+        self.assertEqual(delegate.smoothMode, SmoothMode.NO_SMOOTH)
 
     def test_dialog_populates_all_configurable_fields(self):
         dialog = self._dialog()

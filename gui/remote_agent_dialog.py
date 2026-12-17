@@ -8,7 +8,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QPlainTextEdit,
     QVBoxLayout,
@@ -19,14 +21,16 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     LineEdit,
-    MessageBoxBase,
     PasswordLineEdit,
+    PrimaryPushButton,
     PushButton,
     ScrollArea,
+    SmoothMode,
     SpinBox,
     StrongBodyLabel,
     SubtitleLabel,
     SwitchButton,
+    isDarkTheme,
 )
 
 from agent.remote_protocol import DEFAULT_TASK_CONFIG
@@ -96,12 +100,21 @@ def parse_queue_text(text: str) -> list[list[Any]]:
     return entries
 
 
-class RemoteAgentDialog(MessageBoxBase):
-    """远端 Agent 配置、启动与启动回执弹窗。"""
+class RemoteAgentDialog(QDialog):
+    """远端 Agent 配置、启动与启动回执弹窗。
+
+    使用普通不透明 QDialog，而不是 MessageBoxBase：后者会创建全屏透明遮罩窗口，
+    并在 showEvent 里给整个全屏窗口挂 QGraphicsOpacityEffect 淡入动画；对含长滚动
+    表单的大弹窗来说，滚动/悬停时合成与重绘开销很高，容易明显掉帧。
+    """
 
     def __init__(self, state: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.state = state
+        self.widget = self
+        self.setObjectName("remoteAgentDialog")
+        self.setWindowTitle("远端 Agent")
+        self.setModal(True)
         self._test_worker: RemoteConnectivityWorker | None = None
         self._closing = False
 
@@ -115,6 +128,10 @@ class RemoteAgentDialog(MessageBoxBase):
     # ---------- UI ----------
 
     def _build_ui(self) -> None:
+        self.viewLayout = QVBoxLayout(self)
+        self.viewLayout.setContentsMargins(24, 20, 24, 0)
+        self.viewLayout.setSpacing(10)
+
         title = SubtitleLabel("远端 Agent", self.widget)
         subtitle = CaptionLabel(
             "配置会保存到本机（gui_settings.json 与 user_config.yaml 的任务配置项），"
@@ -131,11 +148,20 @@ class RemoteAgentDialog(MessageBoxBase):
         self.viewLayout.addWidget(self.notice_lbl)
 
         self.scroll = ScrollArea(self.widget)
+        self.scroll.setObjectName("remoteAgentScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        # 用带 objectName 的选择器限定透明样式，避免把 background: transparent
+        # 级联给全部输入框/按钮，导致每个控件都额外做透明合成。
+        self.scroll.setStyleSheet(
+            "QScrollArea#remoteAgentScroll { background: transparent; border: none; }"
+        )
+        # 禁用 QFluentWidgets 的平滑滚动动画：弹窗内容较多，滚轮直接滚动
+        # 不再依赖逐帧动画驱动，低帧率环境也不会出现“滚不动/粘手”。
+        self.scroll.setSmoothMode(SmoothMode.NO_SMOOTH, Qt.Orientation.Vertical)
         content = QWidget(self.scroll)
-        content.setStyleSheet("background: transparent;")
+        content.setObjectName("remoteAgentScrollContent")
+        content.setStyleSheet("QWidget#remoteAgentScrollContent { background: transparent; }")
         form = QVBoxLayout(content)
         form.setContentsMargins(0, 0, 10, 0)
         form.setSpacing(8)
@@ -296,22 +322,29 @@ class RemoteAgentDialog(MessageBoxBase):
         self.receipt_view.setPlaceholderText("暂无远端回执")
         self.viewLayout.addWidget(self.receipt_view)
 
-        self.yesButton.setText("启动远端任务")
-        self.cancelButton.setText("关闭")
-        try:
-            self.yesButton.clicked.disconnect()
-        except (RuntimeError, TypeError):
-            pass
+        footer = QFrame(self)
+        footer.setObjectName("buttonGroup")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 10, 0, 16)
+        footer_layout.setSpacing(12)
+        self.yesButton = PrimaryPushButton("启动远端任务", footer)
+        self.cancelButton = PushButton("关闭", footer)
+        self.yesButton.setMinimumHeight(34)
+        self.cancelButton.setMinimumHeight(34)
         self.yesButton.clicked.connect(self._on_start_clicked)
+        self.cancelButton.clicked.connect(self.reject)
+        footer_layout.addWidget(self.yesButton, 1)
+        footer_layout.addWidget(self.cancelButton, 1)
+        self.viewLayout.addWidget(footer)
 
         win = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
         width = 860 if win is None else max(760, min(860, win.width() - 80))
         height = 760 if win is None else max(600, min(760, win.height() - 80))
-        self.widget.setFixedSize(width, height)
-        # MessageBoxBase 默认给整个弹窗 widget 挂 QGraphicsDropShadowEffect(blur=60)；
-        # 弹窗内含大滚动区时，滚动每一帧都会触发整窗阴影重绘，导致明显掉帧。
-        # 这里移除整窗阴影（弹窗仍有半透明遮罩与独立背景），滚动只重绘可见区域。
-        self.widget.setGraphicsEffect(None)
+        self.resize(width, height)
+        self.setMinimumSize(min(760, width), min(600, height))
+
+        bg = "#14181E" if isDarkTheme() else "#F3F6FA"
+        self.setStyleSheet(f"QDialog#remoteAgentDialog {{ background-color: {bg}; }}")
 
     def _row(self, title: str, desc: str, control: QWidget, parent: QWidget) -> SettingsRowCard:
         row = SettingsRowCard(title, desc, parent)
