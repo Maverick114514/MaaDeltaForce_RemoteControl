@@ -105,10 +105,15 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.assertIsNone(dialog.widget.graphicsEffect())
         self.assertFalse(dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
         self.assertFalse(bool(dialog.windowFlags() & Qt.WindowType.FramelessWindowHint))
-        from qfluentwidgets import SmoothMode
+        from qfluentwidgets import CardWidget, SmoothMode
 
         delegate = dialog.scroll.scrollDelagate.verticalSmoothScroll
         self.assertEqual(delegate.smoothMode, SmoothMode.NO_SMOOTH)
+        # 设置行不再使用带悬停动画与圆角自绘的 CardWidget。
+        self.assertNotIsInstance(dialog.edit_url.parent(), CardWidget)
+        # 弹窗本身不再挂整窗样式表（背景用 QPalette 填充），避免子控件重新 polish。
+        self.assertEqual(dialog.styleSheet(), "")
+        self.assertTrue(dialog.autoFillBackground())
 
     def test_dialog_populates_all_configurable_fields(self):
         dialog = self._dialog()
@@ -260,6 +265,16 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.state.remote_receipts.append("[12:00:00] 远端已成功开始运行")
         self.state.remote_receipts_changed.emit()
         self.assertIn("远端已成功开始运行", dialog.receipt_view.toPlainText())
+
+    def test_receipts_are_not_refreshed_twice_for_one_status_update(self):
+        dialog = self._dialog()
+        with mock.patch.object(dialog.receipt_view, "setPlainText") as set_plain:
+            self.state.remote_receipts.append("[12:00:01] 远端运行中")
+            # state._set_remote_status 会先发 remote_status_changed 再发
+            # remote_receipts_changed；弹窗只应刷新一次文本框。
+            self.state.remote_status_changed.emit("远端运行中")
+            self.state.remote_receipts_changed.emit()
+            self.assertEqual(set_plain.call_count, 1)
 
     def test_start_button_disabled_while_task_running(self):
         self.state.is_running = True

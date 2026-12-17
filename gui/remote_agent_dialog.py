@@ -5,7 +5,7 @@ import secrets
 from typing import Any
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QColor, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -34,7 +34,6 @@ from qfluentwidgets import (
 )
 
 from agent.remote_protocol import DEFAULT_TASK_CONFIG
-from gui.pages.settings import SettingsRowCard
 from gui.remote_connectivity import RemoteConnectivityResult, RemoteConnectivityWorker
 from gui.theme import surface_palette
 
@@ -100,6 +99,28 @@ def parse_queue_text(text: str) -> list[list[Any]]:
     return entries
 
 
+class _RemoteSettingRow(QWidget):
+    """轻量设置行：无卡片背景、悬停动画或自定义绘制，减少滚动与重排开销。"""
+
+    def __init__(self, title: str, desc: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAutoFillBackground(False)
+        self.h_layout = QHBoxLayout(self)
+        self.h_layout.setContentsMargins(4, 6, 4, 6)
+        self.h_layout.setSpacing(12)
+        left = QVBoxLayout()
+        left.setSpacing(1)
+        self.title_lbl = StrongBodyLabel(title, self)
+        self.desc_lbl = CaptionLabel(desc, self)
+        self.desc_lbl.setWordWrap(True)
+        left.addWidget(self.title_lbl)
+        left.addWidget(self.desc_lbl)
+        self.h_layout.addLayout(left, 1)
+
+    def add_control(self, widget: QWidget) -> None:
+        self.h_layout.addWidget(widget)
+
+
 class RemoteAgentDialog(QDialog):
     """远端 Agent 配置、启动与启动回执弹窗。
 
@@ -117,6 +138,7 @@ class RemoteAgentDialog(QDialog):
         self.setModal(True)
         self._test_worker: RemoteConnectivityWorker | None = None
         self._closing = False
+        self._rendered_receipts_text = ""
 
         self._build_ui()
         self._populate_from_state()
@@ -160,8 +182,8 @@ class RemoteAgentDialog(QDialog):
         # 不再依赖逐帧动画驱动，低帧率环境也不会出现“滚不动/粘手”。
         self.scroll.setSmoothMode(SmoothMode.NO_SMOOTH, Qt.Orientation.Vertical)
         content = QWidget(self.scroll)
-        content.setObjectName("remoteAgentScrollContent")
-        content.setStyleSheet("QWidget#remoteAgentScrollContent { background: transparent; }")
+        # QWidget 默认不填充背景，内容容器无需挂样式表；避免样式级联到全部子控件。
+        content.setAutoFillBackground(False)
         form = QVBoxLayout(content)
         form.setContentsMargins(0, 0, 10, 0)
         form.setSpacing(8)
@@ -340,14 +362,19 @@ class RemoteAgentDialog(QDialog):
         win = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
         width = 860 if win is None else max(760, min(860, win.width() - 80))
         height = 760 if win is None else max(600, min(760, win.height() - 80))
-        self.resize(width, height)
-        self.setMinimumSize(min(760, width), min(600, height))
+        # 固定尺寸：避免拖动窗口时对 20 多行含自动换行说明的布局反复重算。
+        self.setFixedSize(width, height)
 
+        # 用 QPalette 而不是给整个 QDialog 设置样式表：避免数百个子控件在创建和
+        # 显示时反复进行样式表匹配/重新 polish。
         bg = "#14181E" if isDarkTheme() else "#F3F6FA"
-        self.setStyleSheet(f"QDialog#remoteAgentDialog {{ background-color: {bg}; }}")
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(bg))
+        self.setPalette(palette)
+        self.setAutoFillBackground(True)
 
-    def _row(self, title: str, desc: str, control: QWidget, parent: QWidget) -> SettingsRowCard:
-        row = SettingsRowCard(title, desc, parent)
+    def _row(self, title: str, desc: str, control: QWidget, parent: QWidget) -> QWidget:
+        row = _RemoteSettingRow(title, desc, parent)
         row.add_control(control)
         return row
 
@@ -401,9 +428,8 @@ class RemoteAgentDialog(QDialog):
         receipts_sig = getattr(self.state, "remote_receipts_changed", None)
         if receipts_sig is not None:
             receipts_sig.connect(self._refresh_receipts)
-        status_sig = getattr(self.state, "remote_status_changed", None)
-        if status_sig is not None:
-            status_sig.connect(lambda _text: self._refresh_receipts())
+        # state._set_remote_status 每次都会同时发 remote_receipts_changed；
+        # 不再额外订阅 remote_status_changed，避免每条回执刷新两次文本框。
         task_sig = getattr(self.state, "task_state_changed", None)
         if task_sig is not None:
             task_sig.connect(lambda _running, _label: self._refresh_start_button())
@@ -601,11 +627,13 @@ class RemoteAgentDialog(QDialog):
         receipts = getattr(self.state, "remote_receipts", None)
         lines = [str(x) for x in receipts] if isinstance(receipts, list) else []
         text = "\n".join(lines)
-        if text != self.receipt_view.toPlainText():
-            self.receipt_view.setPlainText(text)
-            cursor = self.receipt_view.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            self.receipt_view.setTextCursor(cursor)
+        if text == self._rendered_receipts_text:
+            return
+        self._rendered_receipts_text = text
+        self.receipt_view.setPlainText(text)
+        cursor = self.receipt_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.receipt_view.setTextCursor(cursor)
 
     # ---------- 关闭 ----------
 
