@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 一是完善本地游戏客户端模式（`--controller native`）下由外层循环负责启动三角洲行动、长等待时安全退出、到点重新启动并继续原任务；二是增加远端 Agent 模式，本地项目通过内网穿透/组网向远端电脑上的本项目 Agent 发送受控指令包，由远端 Agent 以同一套本地模式执行并回报状态/日志，本地 GUI 能把远端回执显示到现有任务状态和日志界面，不再依赖远程桌面软件窗口截图。
+**Goal:** 一是完善本地游戏客户端模式（`--controller native`）下由外层循环负责启动三角洲行动、长等待时安全退出、到点重新启动并继续原任务；二是增加远端 Agent 模式，本地项目通过内网穿透/组网向远端电脑上的本项目 Agent 发送受控指令包，由远端 Agent 以同一套本地模式执行并回报启动错误与是否真正开始运行，本地 GUI 只显示启动结果/错误，不再依赖远程桌面软件窗口截图。
 
 **Architecture:** 本地模式下，外层循环 `maa_runner.py` 拥有操作系统级动作（拉起启动器、Alt+F4、重新启动、重新绑定控制器）；`BlackSiteCraftOrchestrator` 只做等待决策，用新增的 `lifecycle_mode="local"` 区分本地模式，通过 `last_sleep_request` 请求外层循环执行“退出+休眠+唤醒”，不直接调用 Win32。通过窗口绑定复用现有本地截图/控制链路，不依赖模拟桌面鼠标完成游戏内操作。
 
-远端模式采用“指令包”而不是远程桌面窗口：远端电脑常驻一个 Agent 进程，只在配对令牌校验通过后接受 `start_job` / `stop_job` / `get_status` / `get_logs` / `ping` 等有限命令；Agent 在自身交互式桌面会话内启动 `maa_runner.py --controller native`，复用阶段 A 的启动、退出、休眠与唤醒逻辑。每条指令都有带同一 `request_id` 的 JSON 回执；本地控制 CLI 和本地 GUI 的远端任务模式都通过轮询 `get_status`/`get_logs` 接收回执并更新显示，Agent 不做服务器推送，也不回传屏幕。传输为带 Bearer Token 的 HTTP(S) JSON；本项目不实现 NAT 穿透，部署时使用 Tailscale、ZeroTier、frp 或 SSH 隧道等方式暴露 Agent 端点。
+远端模式采用“指令包”而不是远程桌面窗口：远端电脑常驻一个 Agent 进程，只在配对令牌校验通过后接受 `start_job` / `stop_job` / `get_status` / `get_logs` / `ping` 等有限命令；Agent 在自身交互式桌面会话内启动 `maa_runner.py --controller native`，复用阶段 A 的启动、退出、休眠与唤醒逻辑。每条指令都有带同一 `request_id` 的 JSON 回执；本地控制 CLI 可轮询 `get_status`/`get_logs` 查看状态与日志并执行 `stop_job`；本地 GUI 的远端任务模式只调用 `start_job` 后在有限时间内轮询 `get_status`，直到确认 runner 真正开始运行（`started=true`）或得到失败/超时，不显示远端日志或后续终态。Agent 不做服务器推送，也不回传屏幕。传输为带 Bearer Token 的 HTTP(S) JSON；本项目不实现 NAT 穿透，部署时使用 Tailscale、ZeroTier、frp 或 SSH 隧道等方式暴露 Agent 端点。
 
 **Tech Stack:** Python 3.11、MaaFramework（截屏/OCR/控制器）、ctypes Win32 API（进程身份、前台校验、SendInput）、PySide6 设置页、unittest；远端 Agent 只使用标准库 `http.server`、`urllib.request`、`ssl`、`subprocess` 实现 HTTP(S) JSON 指令包，不新增第三方依赖。
 
@@ -36,7 +36,7 @@
 - 配对令牌只从环境变量 `DFMAA_AGENT_TOKEN` 读取（两端一致），不写入 `user_config.yaml`、不写日志、不进入错误消息。Agent 默认只监听 `127.0.0.1`；监听非回环地址时必须配置 TLS 证书和私钥，远程访问通过加密的隧道/组网或 HTTPS 暴露。
 - 本项目不实现 NAT 穿透、内网打洞，也不管理或探测穿透隧道；用户自行完成穿透，只需把穿透后可访问的目标 IP/端口（或隧道入口地址）作为本地控制端的 `--url`。Agent 只监听配置的地址，不假设自己安装在某个固定路径。
 - 每条 `start_job` 都携带**任务配置快照**：任务入口、运行选项，以及本地可移植的任务配置（`tech`、`work`、`medical`、`armor` 四个制造队列和 `auto_exit_cloud_on_wait`、`cloud_exit_min_wait`、`cloud_wake_lead_seconds`、`cloud_keepalive_interval`、`stash_full_retry_interval`、`notify_webhook_url`）。这些字段由两端共用的协议模块解析和校验；远端把快照合并到自己的基础配置上，生成这次任务的独立有效配置交给 runner。`local_launcher_path`/其他 `local_*` 与 `remote_agent_*` 是机器相关配置，不随指令包发送，远端继续使用自己的值；`config.yaml` 是随代码发布的物品目录/坐标，不属于用户任务配置，两端保持同一代码版本。v1 只下发配置，不把远端运行后的队列变化回写本地。
-- 远端回执是前端显示的唯一来源：`start_job` 先返回 `job_id`/`state` 回执，随后用 `get_status` 取任务状态、用 `get_logs` 取带递增序号的日志。本地 GUI 在专用工作线程内发起这些调用，不阻塞界面线程；显示远端任务状态、失败原因、实时日志与“远端失联”提示。v1 不传输屏幕截图、不轮询远端 `benches/profit_plan` 等本地状态文件；界面不得把本机预览或本地文件状态显示成远端状态。远端失联时任务可能仍在运行，界面不能把它显示成已停止；GUI 关闭或取消监视也不停止远端任务。
+- 远端回执只回答两件事：启动失败错误，以及 runner 是否真正开始运行。`start_job` 接受指令只表示 runner 进程已创建；runner 完成本地启动器/窗口绑定、即将执行任务时打印 `[DFMAA] STARTED` 标记，Agent 读到该标记后才把 `started` 置真。本地 GUI 在专用工作线程内调用 `start_job` 并轮询 `get_status`，等待 `started=true`（显示“远端已成功开始运行”）、明确的失败状态/启动错误，或等待超时；不拉取日志、不显示任务进度/终态/失联状态。CLI 仍可用 `status/logs/stop` 查看与停止任务。v1 不传输屏幕截图、不轮询远端 `benches/profit_plan` 等本地状态文件；界面不得把本机预览或本地文件状态显示成远端状态。GUI 等待期间取消或关闭窗口不会撤回已发出的启动请求，也不会停止已开始的远端任务。
 
 ## 流程设计
 
@@ -85,14 +85,14 @@
 
 1. 远端部署：在远端电脑**已登录且已解锁的交互式桌面会话**中运行 `python remote_agent.py`。Agent 读取 `user_config.yaml` 中的监听配置和环境变量 `DFMAA_AGENT_TOKEN` 中的配对令牌，监听 HTTP(S) 端点；用户通过 Tailscale、ZeroTier、frp 或 SSH 隧道等已有通道让本地能够访问该端点。Agent 不实现穿透和打洞。
 2. 本地控制：本地可用 `python remote_ctl.py --url <url> --token-env DFMAA_AGENT_TOKEN ping|start|status|logs|stop` 发送指令，也可在本地 GUI 设置“远端 Agent”运行方式后从现有仪表盘启动/停止任务（只支持一个远端端点）。两条入口共用协议模块的 `build_start_payload(user_config, ...)`，读取本地 `user_config.yaml` 中可移植的任务配置，加上任务名、`env`、等级、`profit`、`loop`、`no_auto_exit`、`no_auto_launch`、`dry_run` 等白名单选项，生成带 `config_version` 和 `task_config` 快照的 `start_job` 指令包；拿到 `job_id` 后立即返回，后续用 `status`、`logs` 轮询。
-3. Agent 收到 `start_job`：校验协议版本、Bearer Token、JSON 大小、白名单选项和 `task_config`（键集合、版本、类型、范围）；如果上一任务仍在运行则返回 `job_conflict`，不排队；否则生成 `job_id`，按 `request_id` 记录幂等结果。启动前读取远端自己的 `user_config.yaml` 作为基础配置，把 `task_config` 合并覆盖到其上（保留远端机器相关的 `local_*`、`remote_agent_*` 键），写入本次任务独立的 `user_config.yaml` 快照，并在 `subprocess.Popen` 的环境里设置 `DFMAA_USER_CONFIG=<该快照路径>`，用 `[sys.executable, "maa_runner.py", "--env", env, "--controller", "native", "--task", task, ...]` 启动 runner。`--keepalive` 由快照里的 `cloud_keepalive_interval` 生成；runner 的配置读取代码在导入时优先使用 `DFMAA_USER_CONFIG`。runner 在独立进程组中运行，stdout/stderr 合并读入有上限的环形日志缓冲区，任务状态置为 `running`。
+3. Agent 收到 `start_job`：校验协议版本、Bearer Token、JSON 大小、白名单选项和 `task_config`（键集合、版本、类型、范围）；如果上一任务仍在运行则返回 `job_conflict`，不排队；否则生成 `job_id`，按 `request_id` 记录幂等结果。启动前读取远端自己的 `user_config.yaml` 作为基础配置，把 `task_config` 合并覆盖到其上（保留远端机器相关的 `local_*`、`remote_agent_*` 键），写入本次任务独立的 `user_config.yaml` 快照，并在 `subprocess.Popen` 的环境里设置 `DFMAA_USER_CONFIG=<该快照路径>`，用 `[sys.executable, "maa_runner.py", "--env", env, "--controller", "native", "--task", task, ...]` 启动 runner。`--keepalive` 由快照里的 `cloud_keepalive_interval` 生成；runner 的配置读取代码在导入时优先使用 `DFMAA_USER_CONFIG`。runner 在独立进程组中运行，stdout/stderr 合并读入有上限的环形日志缓冲区，任务状态置为 `running`、`started=false`；只有读到启动标记 `[DFMAA] STARTED` 才置 `started=true`。
 4. Agent 收到 `stop_job`：向 runner 进程组发送优雅停止信号（`CTRL_BREAK_EVENT`；runner 的信号列表需补上 `SIGBREAK`），状态置为 `stopping`。等待 15 秒仍未退出时，只对**本次启动的 runner 子进程句柄**调用 `terminate()` 并标记 `stopped`。Agent 不结束游戏、启动器、反作弊服务，也不按进程名批量结束。
-5. runner 退出后 Agent 记录 `succeeded`（退出码 0）或 `failed`（非 0 或启动失败）；`get_status` 返回当前/最近一次任务，`get_logs` 按递增 `seq` 返回环形缓冲区中的日志（支持 `since_seq` 增量游标）；任务结束（无论成功、失败还是停止）后都可以接受新的 `start_job`。
-6. 任务运行期间，游戏启动、退出、休眠、唤醒全部由 runner 的阶段 A 逻辑完成（例如长等待时退游并在到点前唤醒）。Agent 只需保持 runner 进程并收集日志；本地轮询能看到任务持续 `running`，不需要保持远程桌面连接，也不传输屏幕画面。
+5. runner 在 `maa_runner.py` 启动器/窗口绑定成功后、`post_task` 前打印 `[DFMAA] STARTED`；Agent 读日志时据此把当前任务的 `started` 置真并持久化。runner 退出后 Agent 记录 `succeeded`（退出码 0）或 `failed`（非 0 或启动失败）；`get_status` 返回当前/最近一次任务，`get_logs` 按递增 `seq` 返回环形缓冲区中的日志（支持 `since_seq` 增量游标）；任务结束（无论成功、失败还是停止）后都可以接受新的 `start_job`。
+6. 任务运行期间，游戏启动、退出、休眠、唤醒全部由 runner 的阶段 A 逻辑完成（例如长等待时退游并在到点前唤醒）。Agent 只需保持 runner 进程并收集日志；CLI 轮询可看到任务状态，但 GUI 在收到启动确认后即结束等待，不需要保持远程桌面连接，也不传输屏幕画面。
 7. Agent 崩溃或重启：启动时读取持久化的当前任务记录 `debug/remote_agent/state.json`，用 `(runner_pid, runner_create_time)` 校验旧 runner 是否仍是同一个进程。仍存活则恢复 `running` 状态，仍允许 `ping`/`status`/`logs`/`stop`，新 `start_job` 返回冲突，不能重复启动；已退出则把旧任务标记为失败/中断并回到可接受新任务。旧日志若已丢失，`get_logs` 明确返回 `logs_available: false`，不能假装日志完整；恢复出来的任务无法再发 `CTRL_BREAK_EVENT` 时，`stop_job` 只能在 `(pid, create_time)` 校验通过后通过进程句柄强制结束这一个 runner，不触碰游戏和启动器。
 8. 本地客户端不自动重试 `start_job`：网络超时可能表示“指令已执行但响应丢失”。重发必须复用同一个 `request_id`，由 Agent 幂等返回同一个 `job_id`；生成新 `request_id` 再发会变成两次启动，客户端和 CLI 都不得这样做。
-9. 本地 GUI 远端模式（回执消费）：`start_maa_task` 在 `gui_settings.json` 的 `run_mode == "remote"` 时走远端分支，不启动本地 `QProcess`。它校验 `remote_agent_url`、从环境变量 `DFMAA_AGENT_TOKEN` 读取令牌，用 `build_start_payload` 生成同一份指令包，把网络操作全部交给 `RemoteTaskWorker(QThread)`：线程先调用 `start_job`，随后每 1.5 秒调用 `get_status`，并用 `RemoteLogCursor` 调 `get_logs(since_seq=...)` 只取新增日志。worker 用 Qt 信号把 `started_job`/`status_received`/`logs_received`/`finished`/`failed`/`connection_lost`/`connection_restored` 发回主线程；`AppState` 只更新界面状态和通过现有日志信号显示日志，不调用 `_on_proc_finished` 刷新本机文件状态。
-10. GUI 停止与失联：点击停止时调用 `worker.request_stop()`，由 worker 线程调用 `stop_job` 并轮询到终态；不调用 `QProcess.terminate()/kill()`，不直接结束任何本机或远端游戏进程。连续 3 次网络/超时/5xx 失败后发 `connection_lost`，界面显示“远端失联，任务可能仍在运行”，worker 继续每 5 秒重试，恢复后发 `connection_restored` 并继续增量拉日志；认证/协议类 4xx 错误发 `failed` 并停止轮询，同样不能谎报任务已停止。关闭 GUI 或“停止监视”只结束本地轮询，不发送 `stop_job`，不改变远端任务。
+9. 本地 GUI 远端模式（只确认启动）：`start_maa_task` 在 `gui_settings.json` 的 `run_mode == "remote"` 时走远端分支，不启动本地 `QProcess`。它校验 `remote_agent_url`、从环境变量 `DFMAA_AGENT_TOKEN` 读取令牌，用 `build_start_payload` 生成同一份指令包，把网络操作交给 `RemoteTaskWorker(QThread)`：线程调用 `start_job`（同一次启动的所有重试复用同一 `request_id`），随后每 1.5 秒调用 `get_status`，直到 `started=true`（发 `start_succeeded(job_id, status)`）、明确失败（`failed` 状态或 runner 在确认前退出，发 `start_failed(error)`）、不可恢复错误或 300 秒超时（发 `start_failed`）。传输/超时/5xx 最多 3 次尝试；auth/协议错误立即失败（错误文本脱敏令牌）。`AppState` 在 `start_succeeded` 后显示“远端已成功开始运行”并恢复空闲，在 `start_failed` 后显示“远端启动失败：…”并恢复空闲；不调用 `_on_proc_finished`，不接收远端日志/终态。
+10. GUI 停止与关闭：启动等待期间 `stop_maa_task()` 或关闭 GUI 只调用 `worker.cancel_monitoring()` 取消本地等待（不发送 `stop_job`），状态显示“已取消等待远端启动结果；远端任务可能仍在运行，如需停止请使用 remote_ctl.py stop”。不调用 `QProcess.terminate()/kill()`，不直接结束任何本机或远端游戏进程。GUI 不跟踪确认后的远端任务：再次启动会发出新的启动请求，由远端按忙碌/幂等规则处理。
 
 #### 指令包契约（v1）
 
@@ -123,8 +123,8 @@
 | command | payload | result |
 |---|---|---|
 | `ping` | `{}` | `{"device_name": "...", "busy": false, "state": "idle"}` |
-| `start_job` | `task`、`env`、`level`、布尔开关、`config_version`、`task_config`（完整结构与校验见下） | `{"job_id": "...", "state": "running"}` |
-| `get_status` | `{}` | `{"state": "idle|running|stopping|succeeded|failed|stopped", "busy": false, "job": null 或 {"job_id","task","env","started_at","finished_at","exit_code","error"}}` |
+| `start_job` | `task`、`env`、`level`、布尔开关、`config_version`、`task_config`（完整结构与校验见下） | `{"job_id": "...", "state": "running", "started": false}` |
+| `get_status` | `{}` | `{"state": "idle|running|stopping|succeeded|failed|stopped", "busy": false, "started": false, "job": null 或 {"job_id","task","env","started": false,"started_at","finished_at","exit_code","error"}}`（`started` 仅表示 runner 已打印启动标记，不表示任务最终成功） |
 | `get_logs` | `{"tail": 200}` 或 `{"since_seq": 17, "tail": 200}` | `{"job_id": "...", "lines": [{"seq": 18, "text": "..."}], "next_seq": 19, "truncated": false, "logs_available": true}` |
 | `stop_job` | `{}` | `{"state": "idle|stopping|stopped|succeeded|failed"}`；没有运行中的任务时是幂等的，返回当前状态 |
 
@@ -220,11 +220,11 @@
 | `agent/craft_service.py` | 修改 | `USER_CONFIG_PATH` 支持 `DFMAA_USER_CONFIG` 环境变量覆盖，默认仍指向仓库根目录的 `user_config.yaml`；供远端 runner 使用任务配置快照。 |
 | `maa_runner.py` | 修改 | `plan_lifecycle`、本地会话创建、初始启动、请求处理、重绑、本地请求动作分派；抽出 `install_stop_signal_handlers` 并让 runner 响应 `SIGBREAK` 以支持远端优雅停止。 |
 | `gui/pages/settings.py` | 修改 | 新增“本地游戏启动器”路径行和文件选择、自动退出说明；新增“远端 Agent”分组（运行方式、URL、CA 文件，令牌只提示环境变量）；加载/保存 `local_launcher_path` 与 GUI 远端设置。 |
-| `gui/pages/dashboard.py` | 修改 | 在远端运行方式下显示远端任务状态、失联/终态提示和“远端模式不传屏幕”标识；不把本机预览/截图当作远端画面。 |
-| `gui/state.py` | 修改 | 新增 `remote_status_changed`/`remote_connection_changed` 信号；`start_maa_task`/`stop_maa_task` 在 `run_mode=="remote"` 时改用 `RemoteTaskWorker`，把远端日志接入现有日志信号和 `_parse_log_line`，不调用本地 `QProcess` 与 `_on_proc_finished` 的磁盘刷新；新增 `cancel_remote_monitoring()`。 |
+| `gui/pages/dashboard.py` | 修改 | 在远端运行方式下显示启动结果/错误提示和“远端模式不传屏幕”标识；不把本机预览/截图当作远端画面。 |
+| `gui/state.py` | 修改 | 新增 `remote_status_changed` 信号；`start_maa_task` 在 `run_mode=="remote"` 时创建 `RemoteTaskWorker`，只在 `start_succeeded`/`start_failed` 后恢复空闲并更新启动结果/错误文案；等待期间停止或关闭只取消本地等待；不调用本地 `QProcess`、不解析远端日志、不调用 `_on_proc_finished`；新增 `cancel_remote_monitoring()`。 |
 | `gui/main_window.py` | 修改 | 托盘退出/窗口关闭时，远端任务改调 `state.cancel_remote_monitoring()`（不发送 `stop_job`），本地/云任务仍调用 `stop_maa_task()`。 |
-| `gui/remote_task.py` | 新建 | `RemoteTaskWorker(QThread)`：在工作线程执行 `start_job`、状态轮询、基于 `since_seq` 的日志拉取、`stop_job`、失联重试；`create_remote_client(gui_settings, env=...)` 负责校验 URL/令牌/CA；`format_remote_status` 负责不把失联/未知显示成已停止。只依赖 `RemoteAgentClient` 和 QtCore，不创建窗口。 |
-| `tests/test_remote_frontend.py` | 新建 | 假客户端下验证远端 worker 的回执处理、日志游标/去重、终态、停止、失联与恢复、认证错误；验证客户端配置读取不泄漏令牌以及状态文案映射。 |
+| `gui/remote_task.py` | 新建 | `RemoteTaskWorker(QThread)`：在工作线程执行 `start_job` 与 `get_status` 启动确认（同 request_id 重试、300 秒超时、取消等待），发 `start_succeeded(job_id, status)` 或 `start_failed(error)`；`create_remote_client(gui_settings, env=...)` 负责校验 URL/令牌/CA；`format_remote_status` 只生成“正在连接/已成功开始运行/启动失败”文案。不拉日志、不发 `stop_job`。 |
+| `tests/test_remote_frontend.py` | 新建 | 假客户端下验证启动确认/失败/已完成但未 started 仍等待/超时/取消、同 request_id 重试、认证与协议错误脱敏；验证 AppState 成功/失败显示、等待期间停止/关闭只取消本地等待、不启动本地进程；验证客户端配置读取不泄漏令牌。 |
 | `user_config.yaml` | 修改 | 新增本地模式默认键。 |
 | `README.md` | 修改 | 本地模式启动/退出说明、远端 Agent 部署/指令包/配置快照/本地 GUI 远端模式与回执显示、已知限制。 |
 | `tests/test_local_game.py` | 新建 | 配置解析、窗口接管、启动器 OCR 流程、退出、前台校验、进程身份、确认按钮、超时。 |
@@ -528,8 +528,8 @@ class RemoteLogCursor:
 - **状态恢复：** `recover()` 只有在 PID 与创建时间都匹配时才恢复 `running` 并阻止新任务；旧 runner 已死则标记中断并允许新任务；日志丢失时 `logs_available` 为 `false`，不能把空日志伪装成完整日志。
 - **不泄漏/不阻塞：** 日志环形缓冲有上限，子进程管道被持续读取；`stop_job` 的 HTTP 响应不等待整个 15 秒优雅停止窗口（由后台线程计时）；异常路径必须清理日志线程和管道。
 - **任务配置下发：** `start` 传来的 10 个任务键必须在远端被严格校验并写入独立快照；远端 `local_*`/`remote_agent_*` 不被覆盖，基础 `user_config.yaml` 不被修改，队列变化不回写本地；`DFMAA_USER_CONFIG` 只影响 runner 的 `user_config` 读取，不改变 `config.yaml`；缺失/非法配置不得启动 runner。对应 `tests/test_remote_protocol.py`、`tests/test_remote_agent.py`、`tests/test_remote_config_snapshot.py` 与 `tests/test_remote_client.py`。
-- **回执与日志序号：** 每条响应保留请求的 `request_id`，Agent 不主动推送；`get_logs` 的 `lines` 为带严格递增 `seq` 的对象，`since_seq` 只返回新增行、无新行不丢失游标、游标过期标 `truncated`、日志不可用时不推进游标；CLI 打印文本行而非对象。对应 `tests/test_remote_agent.py`、`tests/test_remote_client.py`。
-- **GUI 远端回执显示：** 远端模式只能通过 `RemoteTaskWorker` 更新状态/日志并进行网络调用，不启动本地 `QProcess`、不调用 `_on_proc_finished` 刷新本地文件、不展示本机截图为远端状态；只有远端确认 `stopped` 才显示“已停止”，失联/4xx/协议错误不得显示“已停止”或“已完成”；`job_finished` 终态前先补齐最终日志；关闭 GUI 或停止监视不发送 `stop_job`；本地/云模式行为不变。对应 `tests/test_remote_frontend.py` 和人工验收。
+- **回执与启动确认：** 每条响应保留请求的 `request_id`，Agent 不主动推送；`start_job` 接受指令不代表开始运行，`get_status` 的 `started`/`job.started` 只在 runner 日志出现 `[DFMAA] STARTED` 后为真，失败或未进入循环保持 false；`get_logs` 仍保持 `seq`/`since_seq`/`truncated`/`logs_available` 语义供 CLI 使用。对应 `tests/test_remote_agent.py`、`tests/test_remote_client.py`。
+- **GUI 远端回执只报启动结果：** GUI 线程只调用 `start_job`/`get_status`，只在 `started=true` 时显示“远端已成功开始运行”，失败/超时显示“远端启动失败：…”，不拉日志、不显示任务进度或终态；不启动本地 `QProcess`、不调用 `_on_proc_finished` 刷新本地文件；等待期间取消/关闭不发送 `stop_job`；已确认启动后 GUI 不再跟踪任务；本地/云模式行为不变。对应 `tests/test_remote_frontend.py` 和人工验收。
 
 ## 任务
 
@@ -792,14 +792,14 @@ class RemoteLogCursor:
 - `user_config.yaml` 增加 `remote_agent_host: "127.0.0.1"`、`remote_agent_port: 8765`、`remote_agent_tls_cert: ""`、`remote_agent_tls_key: ""`，并加注释说明令牌来自环境变量 `DFMAA_AGENT_TOKEN`；不加入令牌字段。
 - `README.md` 新增“远端 Agent（指令包）”小节，包含：角色图/流程（本地 GUI 或 `remote_ctl.py` → 加密隧道/组网 → 远端 `remote_agent.py` → `maa_runner.py --controller native` → 启动器/游戏）、远端启动命令、令牌设置示例（PowerShell 与 bash）、监听/TLS 配置、Tailscale/SSH 隧道示例或链接、`ping/start/status/logs/stop` 命令、`--request-id` 幂等重试说明、Agent 必须运行在已登录解锁的桌面会话而非 Windows 服务、任务运行期间不传屏幕、停止只会停止 runner 而不是强制关闭游戏、长等待退游/唤醒沿用本地模式配置。明确写出：远端 `user_config.yaml` 必须像本地模式一样配置 `local_game_exe_path`（校验游戏可执行文件）和 `local_launcher_path`，Agent 才能启动游戏；游戏启动、退出、唤醒只由远端 runner 完成。
 - `README.md` 新增“本地任务配置如何下发”说明：`remote_ctl.py start` 默认读取仓库根目录 `user_config.yaml`（`--config` 可覆盖），只把 `tech`/`work`/`medical`/`armor` 四个制造队列和 `auto_exit_cloud_on_wait`、`cloud_exit_min_wait`、`cloud_wake_lead_seconds`、`cloud_keepalive_interval`、`stash_full_retry_interval`、`notify_webhook_url` 共 10 个键作为 `task_config` 发送，并附 `config_version: 1`；任务入口、环境、等级和布尔运行选项来自 CLI 参数。远端用请求里的 `task_config` 覆盖远端基础配置中的同名键，保留远端 `local_*`/`remote_agent_*`，写入 `debug/remote_agent/jobs/<job_id>/user_config.yaml` 后通过 `DFMAA_USER_CONFIG` 交给 runner；`config.yaml` 是随代码发布的物品目录，不发也不合并，两端需使用同一版本。队列变化只写任务快照，不修改远端基础 `user_config.yaml`，不回写本地；`status`/`logs` 不返回快照内容，清理 `debug/remote_agent/jobs` 可删除历史快照。
-- `README.md` 新增“本地 GUI 使用远端 Agent”说明：在设置页选择远端运行方式并填写隧道后的 URL/可选 CA 文件，启动前在启动 GUI 的同一终端设置 `DFMAA_AGENT_TOKEN`；令牌不写入 GUI 设置与日志。说明任务按钮、状态文字（运行中/停止中/已完成/已停止/失败）、实时日志与“远端失联，任务可能仍在运行”提示的来源和限制；远端模式不使用本机 `controller`/`cdp_port`/屏幕预览，也不读取或回传远端 `benches/profit_plan` 等文件；关闭窗口或停止监视不等于停止远端任务。说明 `get_logs` 的 `seq`/`since_seq` 增量机制和日志不完整提示。
+- `README.md` 新增“本地 GUI 使用远端 Agent”说明：在设置页选择远端运行方式并填写隧道后的 URL/可选 CA 文件，启动前在启动 GUI 的同一终端设置 `DFMAA_AGENT_TOKEN`；令牌不写入 GUI 设置与日志。说明 GUI 回执只显示“正在连接/已成功开始运行/启动失败（含超时）”，是否成功以 runner 打印 `[DFMAA] STARTED` 为准；不显示远端日志、进度或终态，查看日志/状态/停止用 `remote_ctl.py`。等待期间取消或关闭窗口只取消本地等待、不撤回启动请求；确认后 GUI 不再跟踪远端任务。说明远端模式不使用本机 `controller`/`cdp_port`/屏幕预览，也不读取或回传远端 `benches/profit_plan` 等文件。
 - 文档明确：远程桌面软件窗口模式不在本计划内；若没有加密隧道，不要把 Agent 端口直接暴露到公网；非回环监听必须 TLS。
 
 - [ ] 修改 `user_config.yaml` 与 `README.md`；核对 README 中所有命令路径、参数名与 Task 6–10 的接口一致：启动命令为 `python remote_agent.py`，本地命令为 `python remote_ctl.py --url <url> ping`、`python remote_ctl.py --url <url> --config path/to/user_config.yaml start ...` 等；配置快照示例的 10 个键、默认值、`config_version: 1` 和 Task 6 的 `TASK_CONFIG_KEYS`/`DEFAULT_TASK_CONFIG` 逐一对齐。
 - [ ] 在仓库根目录运行 `python -m py_compile remote_agent.py remote_ctl.py agent/remote_agent.py agent/remote_client.py agent/remote_protocol.py`，再运行 `python -X utf8 tools/ci_verify.py --mode ci` 和全量单测。
 - [ ] 提交：`git add user_config.yaml README.md && git commit -m "docs: document remote agent deployment and limits"`。
 
-### Task 10: 本地 GUI 远端模式与回执显示
+### Task 10: 本地 GUI 远端模式与启动回执
 
 **Files:**
 - Create: `gui/remote_task.py`
@@ -808,39 +808,27 @@ class RemoteLogCursor:
 - Modify: `gui/main_window.py`
 - Modify: `gui/pages/settings.py`
 - Modify: `gui/pages/dashboard.py`
-- Modify: `README.md`
+- Modify: `agent/remote_protocol.py`、`agent/remote_agent.py`、`maa_runner.py`
+- Modify: `tests/test_remote_agent.py`、`README.md`
 
 **Interfaces:**
-- `gui_settings.json` 新增三个键：`run_mode`（`"local"`/`"remote"`，默认 `"local"`，未知值按 `"local"` 处理并提示）、`remote_agent_url`（默认 `""`）、`remote_agent_ca_file`（默认 `""`）；加载旧设置时补齐默认值。`DFMAA_AGENT_TOKEN` 只从环境变量读取，不存储在 GUI 设置、不写日志。
-- `gui/remote_task.py` 提供 `create_remote_client(gui_settings: Mapping[str, Any], *, env: Mapping[str, str] | None = None, ssl_context=None) -> RemoteAgentClient`：校验 URL 和令牌（缺失/空白时报带中文说明的 `RemoteAgentError("client_config_error", ..., None)`），把 CA 路径传给客户端；不发起网络请求，不把令牌放进异常文本或 `repr`。
-- `RemoteTaskWorker(QThread)`：构造参数 `(client, payload, *, request_id: str | None = None, poll_interval: float = 1.5, retry_interval: float = 5.0, max_consecutive_failures: int = 3, parent=None)`；信号 `started_job(str, object)`（`job_id`、首次状态）、`status_received(object)`、`logs_received(object)`（本次新增文本行列表）、`log_notice(str)`（日志不可用/不完整提示）、`job_finished(str, object)`（终态与终端状态对象）、`failed(str, bool)`（错误摘要，以及远端任务是否可能仍在运行）、`connection_lost(str)`、`connection_restored()`。`QThread.finished` 是 Qt 内建信号，不占用它；`request_stop()` 线程安全地请求停止，`cancel_monitoring()` 只结束本地轮询而不请求远端停止。所有等待集中在可替换的 `_wait(seconds)` 中，默认 `threading.Event.wait`；测试注入不睡眠实现并直接调用 `run()`。
-- 单次启动的幂等：worker 在启动前生成一次 `request_id`（未传入时用 `uuid.uuid4().hex`），所有 `start_job` 重试都复用同一个编号，绝不自动生成第二个编号。`start_job` 后先调用 `get_status`/`get_logs`，即使首次回执已是终态也先拉取最终日志再发 `job_finished`。
-- 轮询顺序与终态：每轮先 `get_status`，非终态时用 `RemoteLogCursor` 调 `get_logs(tail=200, since_seq=cursor.next_seq)`（`cursor.next_seq is None` 时不传 `since_seq`）并发出新增文本；状态为 `succeeded`/`failed`/`stopped` 时循环分页拉取尾部日志直到某页没有新增行或 `next_seq` 不再前进（最多 50 页，防服务端异常导致死循环），然后发 `job_finished(terminal_state, status)` 并退出循环。只有收到 `stopped` 才显示已停止；`succeeded`/`failed` 按真实终态显示；`idle` 或无法识别的状态视为协议错误。状态响应缺少 `job_id` 或与本任务 `job_id` 不一致时发 `failed`，不继续轮询。
-- 停止：`request_stop()` 后若已经拿到 `job_id` 且当前非终态，调用一次 `stop_job`（传输失败可重试，4xx 按不可恢复失败处理），之后只轮询 `get_status` 直到 `stopped`/`succeeded`/`failed`；收到终态前按钮显示“正在停止，等待远端确认”，`job_finished` 只携带远端实际终态，不把本地请求当作停止成功。`start_job` 尚未返回时请求停止，则拿到 `job_id` 后立即进入上述停止流程；若启动请求失败，则发 `failed`。
-- 失联与不可恢复错误：传输层异常/超时和 HTTP 5xx 是暂时故障，连续达到 `max_consecutive_failures` 次发一次 `connection_lost("远端失联，任务可能仍在运行")`，之后以 `retry_interval` 重试；任一请求成功则清零计数，若曾失联则发 `connection_restored()` 并继续用原游标增量拉日志。HTTP 4xx、响应协议错误等不可恢复错误结束本地轮询并发 `failed(message, may_be_running)`：在拿到 `job_id` 之前的启动失败为 `False`（可确定没有启动），在拿到 `job_id` 之后为 `True`（任务可能仍在运行）；两种都不发 `job_finished`、不显示“已停止”。失联/失败期间不调用 `_on_proc_finished`，不重置远端任务显示为完成。
-- `gui/state.py` 新增信号 `remote_status_changed = Signal(str)`、`remote_connection_changed = Signal(bool, str)`；`is_running` 在本地 `QProcess` 运行、远端 worker 尚未结束或 `_remote_unknown` 为真（远端状态未知、放弃监视前）时为真，开始启动到终态确认之间都阻止第二个任务；新增 `_remote_worker`/`_remote_client`/`_remote_unknown` 字段但不改动现有本地 `_runner_proc` 语义。
-- `start_maa_task` 远端分支：`run_mode == "remote"` 时先 `create_remote_client`，再用 `build_start_payload(self.get_user_config(), task=task_name, env=..., level=..., dry_run=dry_run)`；`profit`/`loop`/`no_auto_exit`/`no_auto_launch` 保持默认 `False`，由 runner 按任务入口名推导（与现有本地 GUI 一致）。连接 `RemoteTaskWorker` 信号到 `AppState` 槽后启动线程；不构造/启动 `QProcess`，不设置 `_runner_proc`，不使用 `controller`/`cdp_port`/`save_draw`。`stop_maa_task` 远端分支调用 `worker.request_stop()`，绝不调用 `QProcess.terminate()/kill()`。
-- 显示映射：`AppState` 创建远端 worker 后立即发 `task_state_changed(True, "远端：" + task_label)` 并显示“正在连接远端…”，防止同时启动第二个任务；`started_job` 后改为“远端运行中”；`remote_status_changed` 文案至少区分“远端正在连接”“远端运行中”“远端正在停止（等待确认）”“远端任务已完成”“远端任务失败：<错误摘要>”“远端任务已停止”；收到 `job_finished` 才发 `task_state_changed(False, "")`。`connection_lost` 发 `remote_connection_changed(False, "远端失联，任务可能仍在运行")`，保留运行指示并允许在恢复后继续；`connection_restored` 发 `(True, "已重新连接远端")`。`logs_received` 的每一行通过现有 `log_received`/`_parse_log_line` 显示并产生 `log_entry_received`，不读取或刷新本地收益、排除列表、工作台、截图缓存；`log_notice` 用 `log_received` 和仪表盘提示显示“远端日志不可用/部分日志可能已丢失”。`failed(message, may_be_running)`：`False` 时显示“远端启动失败：<错误摘要>”并发 `task_state_changed(False, "")`；`True` 时显示“远端任务状态未知：<错误摘要>，任务可能仍在运行”，继续保留运行指示并用 `_remote_unknown` 标志阻止启动新任务，直到用户关闭/重启 GUI 或显式调用 `cancel_remote_monitoring()`，绝不自动改成“已停止”。
-- 关闭与脱离：`gui/main_window.py` 的托盘退出和窗口关闭路径在存在远端任务时调用 `state.cancel_remote_monitoring()`（取消 worker 监视并等待线程结束，不调用 `stop_job`），在本地/云任务时保持现有 `stop_maa_task()` 行为。`AppState.cancel_remote_monitoring()` 完成后重置本地 UI 任务状态，但不改变远端任务。
-- 设置页：在现有设置页新增“远端 Agent”分组；运行方式下拉（本地/云游戏、远端 Agent）决定是否启用 URL 和 CA 文件选择框；令牌提示只说明在启动 GUI 的环境设置 `DFMAA_AGENT_TOKEN`，不提供令牌输入框。保存时不联网；URL 校验在启动远端任务时进行，失败用 toast 和日志提示。
-- 仪表盘：现有任务按钮和停止按钮继续使用；新增一行远端状态/连接提示标签，订阅 `remote_status_changed`、`remote_connection_changed` 和 `task_state_changed`；远端模式下显示“远端模式：不显示本机截图预览”，不把本机截图/工作台数据标成远端。失联或监视失败时保留“任务可能仍在运行”的提示，不以 toast 宣称已停止。
+- `gui_settings.json` 新增三个键：`run_mode`（`"local"`/`"remote"`，默认 `"local"`，未知值按 `"local"` 处理）、`remote_agent_url`（默认 `""`）、`remote_agent_ca_file`（默认 `""`）；加载旧设置时补齐默认值。`DFMAA_AGENT_TOKEN` 只从环境变量读取，不存储在 GUI 设置、不写日志。
+- `create_remote_client(gui_settings: Mapping[str, Any], *, env=None, ssl_context=None) -> RemoteAgentClient`：校验 URL 和令牌（缺失/空白/过短时报带中文说明的 `RemoteAgentError("client_config_error", ..., None)`），把 CA 路径传给客户端；不发起网络请求，不把令牌放进异常文本或 `repr`。
+- `format_remote_status(state: str, detail: str = "") -> str`：只区分 `connecting`（远端正在连接…）、`started`（远端已成功开始运行）、`failed`（远端启动失败：<错误摘要>）；其他状态不冒充成功。
+- `RemoteTaskWorker(QThread)`：构造参数 `(client, payload, *, request_id=None, poll_interval=1.5, retry_interval=5.0, max_consecutive_failures=3, startup_timeout=300.0, clock=time.monotonic, parent=None)`；信号仅 `start_succeeded(str, object)`（`job_id`、状态对象）与 `start_failed(str)`（错误摘要）。`cancel_monitoring()` 线程安全地取消本地等待；所有等待集中在可替换的 `_wait(seconds)`（默认 `threading.Event.wait`），测试直接调用 `run()`。
+- 启动确认：worker 在启动前生成一次 `request_id`（未传入时为 `uuid.uuid4().hex`），所有启动重试复用同一编号。流程为 `start_job` → 轮询 `get_status`：`started=true` 立即发 `start_succeeded`；状态为 `failed` 发 `start_failed(远端错误)`；状态为 `succeeded`/`stopped` 但 `started=false` 发 `start_failed("任务在确认开始运行前已结束")`（启动后立刻失败/被停止不能显示成功）；`idle`、缺 `job_id`、`job_id` 不一致或响应格式错误为协议错误；超时发 `start_failed("等待远端确认开始运行超时…")`。`running` 且 `started=false` 表示仍在启动/加载，继续等待。启动确认后 worker 直接结束，不发送 `stop_job`、不拉日志、不再查询终态。
+- 重试与错误：传输层异常、超时、HTTP 5xx 最多 3 次尝试，间隔 `retry_interval`（等待可被取消）；HTTP 4xx（含 401/409）、协议错误立即 `start_failed`；错误文本脱敏令牌。`start_job` 已成功但 `get_status` 持续不可达直至超时，只能报“启动失败：等待确认超时/连接失败”，不能声称远端未启动。
+- `agent/remote_protocol.py` 新增 `REMOTE_STARTED_MARKER = "[DFMAA] STARTED"`；`maa_runner.py` 在本地启动器/窗口绑定成功并打印 `开始执行任务` 后、`tasker.post_task` 前打印该标记。`JobManager` 任务记录/持久化/`get_status` 增加 `started`（`job.started` 同步），读到该标记行才置真；恢复的存活任务默认 `started=true`（原进程已越过启动阶段）；启动前失败保持 false。
+- `gui/state.py` 仅有 `remote_status_changed = Signal(str)`；新增 `_remote_worker`/`_remote_client`，`is_running` 包含本地运行或 `_remote_worker is not None`（仅启动确认等待期间）。`_start_remote_task`：创建 worker 后发 `task_state_changed(True, "远端：" + label)`，状态“远端正在连接…”；`start_succeeded` 后显示“远端已成功开始运行”、记录一条 `[GUI]` 日志/成功 toast、清 worker 并恢复空闲；`start_failed` 后显示“远端启动失败：…”、错误日志/error toast、恢复空闲。配置错误不发 `task_state_changed`，只显示错误文案/日志/toast。
+- 远端分支的 `start_maa_task` 用 `create_remote_client` 和 `build_start_payload(self.get_user_config(), task=task_name, env=..., level=..., dry_run=dry_run)`；不启动 `QProcess`、不设置 `_runner_proc`、不使用 `controller`/`cdp_port`/`save_draw`，不调用 `_on_proc_finished`，不把远端日志送入 `_parse_log_line`。`stop_maa_task` 在等待期间只调 `cancel_remote_monitoring()` 并在状态/日志中说明“已取消等待远端启动结果；远端任务可能仍在运行，如需停止请使用 remote_ctl.py stop”；本地/云路径保持原逻辑。
+- 关闭路径：`gui/main_window.py` 的 `_quit_app`/`closeEvent` 在存在远端 worker 时调用 `cancel_remote_monitoring()`（只取消本地等待），本地/云仍调用 `stop_maa_task()`。`cancel_remote_monitoring()` 取消并等待 worker、清空远端引用/状态、若有本地任务运行则不清理；否则恢复空闲。
+- 设置页与仪表盘：设置页新增远端分组、运行方式/URL/CA；“测试连通性”保持发送 `ping`。仪表盘只显示一行远端状态标签，订阅 `remote_status_changed` 与 `task_state_changed`，不显示连接/失联标签；远端模式继续禁用本机预览和云按钮。
 
-- [ ] 新建 `tests/test_remote_frontend.py`。使用脚本化假客户端和可直接调用 `run()` 的 `RemoteTaskWorker`（把 `_wait` 替换为空操作，记录每次等待秒数），至少覆盖：
-  - `test_worker_starts_polls_status_and_emits_incremental_logs_until_success`：`start_job` 返回 `running`，状态依次 `running`→`succeeded`，`get_logs` 分页含重复页和新行；断言 `started_job`、状态更新、仅新增日志文本、最终 `job_finished("succeeded", ...)`，状态轮询间隔 `poll_interval`、重试间隔 `retry_interval`。
-  - `test_worker_reuses_one_request_id_across_start_retries`：`start_job` 前两次抛连接错误、第三次成功；断言三次收到同一个 `request_id`，且没有第二个任务启动。
-  - `test_worker_request_stop_waits_for_remote_terminal_state`：运行中调用 `request_stop()`，假客户端状态从 `running`→`stopping`→`stopped`；断言 `stop_job` 只调用一次、期间无 `job_finished`、最终只发 `job_finished("stopped", ...)`；另测远端实际返回 `succeeded` 时按 `succeeded` 结束，不伪造成 `stopped`。
-  - `test_worker_connection_loss_reports_and_recovers_without_claiming_stopped`：前 3 次状态/日志请求超时，之后恢复；断言 `connection_lost` 只发一次、没有 `job_finished`、恢复后发 `connection_restored` 并继续拉取；用原游标，不重复旧日志。
-  - `test_worker_auth_or_protocol_error_fails_without_finish_event`：`start_job` 返回 HTTP 401/400 时 `failed` 的第二个参数为 `False`；已拿到 `job_id` 后 `get_status` 返回 401/400 或响应 `job_id` 不匹配时第二个参数为 `True`；均不发 `job_finished`、不再调用后续接口、错误文本不含令牌。
-  - `test_worker_log_unavailable_keeps_cursor_and_truncated_warns`：`logs_available=False` 页不产生文本且游标不前进，`truncated=True` 页推进游标并发一次提示；`RemoteLogCursor` 换 job 时重置。
-  - `test_create_remote_client_validates_settings_without_leaking_token`：缺 URL/缺令牌/短令牌返回可操作错误且异常文本和 `repr` 不含令牌；设置 `run_mode="remote"` 才创建客户端，`env` 注入令牌；CA 路径正确传入且 URL 使用客户端的 HTTPS/回环校验。
-  - `test_remote_status_formatting_never_renders_lost_or_unknown_as_stopped`：把各状态、失联和 `failed` 摘要送纯函数 `format_remote_status`（放在 `gui/remote_task.py`，供 `AppState`/仪表盘复用），断言只有 `stopped` 文案含“已停止”，失败/失联文案说明任务可能仍在运行。
-- [ ] 运行 `python -X utf8 -m unittest discover -s tests -p "test_remote_frontend.py" -v`，确认新增测试因缺实现而失败；再运行现有 `tests/test_orchestrator_regressions.py`、`tests/test_native_maa.py`，确认本机/云模式预期不变。
-- [ ] 实现 `gui/remote_task.py` 的 `create_remote_client`、`format_remote_status` 与 `RemoteTaskWorker`（QThread 只做信号转发，循环/停止/游标/重试逻辑可在测试中同步执行）；沿用 `RemoteLogCursor` 和 `RemoteAgentClient`，不复制协议常量或 URL/令牌校验逻辑。
-- [ ] 修改 `gui/state.py`：给默认 `gui_settings` 加三个键并在加载时补齐；新增远端信号、worker 生命周期、远端分支的 `start_maa_task`/`stop_maa_task`/`cancel_remote_monitoring`；只在远端模式把日志送入现有显示路径，不调用 `_on_proc_finished` 的磁盘刷新。核对 `_parse_log_line` 不写本地状态文件，若其中有本地缓存/截图副作用则远端日志改走只更新文本/进度信号的显示入口。
-- [ ] 修改 `gui/main_window.py` 的关闭/退出路径：远端 worker 存活时改调 `cancel_remote_monitoring()`，不调用 `stop_job`；本地/云路径仍调用 `stop_maa_task()`。修改 `gui/pages/settings.py` 添加远端分组和保存键；修改 `gui/pages/dashboard.py` 添加状态标签和远端模式提示，订阅 `AppState` 的远端信号。
-- [ ] 更新 `README.md` 的 GUI 远端模式说明和验证步骤；运行 `python -m py_compile gui/remote_task.py gui/state.py gui/main_window.py gui/pages/settings.py gui/pages/dashboard.py`，运行 `test_remote_frontend.py`、现有 GUI 相关测试及全量单测。
-- [ ] 人工验收（Windows 真机）：设置页选择远端模式、填 URL/CA、在终端设置令牌启动 GUI；从仪表盘启动一个 loop 任务，确认本地不产生 runner / 不显示本机截图，远端只产生一个 runner；日志随远端输出增量出现且无重复，状态显示运行中；在远端制造长等待/退游/唤醒，GUI 仍显示运行中并在恢复后继续日志；点击停止显示“等待确认”，远端状态变 `stopped` 后 GUI 才显示已停止；断网 3 次轮询后显示“远端失联，任务可能仍在运行”且远端任务未停止，恢复网络后自动重连并续传日志；认证错误时显示状态未知而非已停止；直接关闭 GUI 后远端任务继续运行。
-- [ ] 提交：`git add gui/remote_task.py gui/state.py gui/main_window.py gui/pages/settings.py gui/pages/dashboard.py tests/test_remote_frontend.py README.md && git commit -m "feat: show remote agent receipts in desktop GUI"`。
+- [ ] 新建 `tests/test_remote_frontend.py`（假客户端 + 可同步 `run()` 的 worker），至少覆盖：启动后 `started=true` 立即成功（即使状态为 running）；`running` 且未 started 继续等待；`failed`/启动前退出/立即终止/超时/`idle`/`job_id` 不匹配/401/409/5xx 耗尽各自报错；启动重试复用同一个 `request_id`；状态请求瞬时失败重试后成功；取消等待不发信号；token 不出现在失败文本；只调用 `start_job`/`get_status`；`create_remote_client` 配置读取与脱敏；`format_remote_status` 文案；`AppState` 成功/失败/等待期间停止/关闭清理/配置错误，断言不启动本地进程、不调用 `_on_proc_finished`、不解析日志、不显示运行中。
+- [ ] `tests/test_remote_agent.py` 增加：runner 打印启动标记后 `status()["started"]` 与 `job["started"]` 为真；确认前退出/失败保持 false；同一 `request_id` 在确认前重发不启动第二个进程；`recover()` 对存活任务按已启动处理、已退出且未启动的任务保持 false。
+- [ ] 按上述实现 `agent/remote_protocol.py`、`agent/remote_agent.py`、`maa_runner.py`、`gui/remote_task.py`、`gui/state.py`、`gui/main_window.py`、`gui/pages/dashboard.py`、`gui/pages/settings.py`，并更新 `README.md` 的 GUI 远端说明（只显示启动结果/错误；日志、状态、停止用 CLI；等待期间取消/关闭不撤回请求）。
+- [ ] 运行相关单测与全量单测、`python -X utf8 tools/ci_verify.py --mode ci`；人工验收：远端正常启动 runner 时 GUI 只在 runner 进入循环后显示成功；启动器失败/登录失效时显示对应错误并恢复空闲；等待期间取消/关闭不停止远端；确认后关闭 GUI 不影响远端任务；取消时提示用 `remote_ctl.py stop`；远端模式不产生本地 runner/截图。
+- [ ] 提交本次“简化远端回执为启动确认”的增量（含测试与文档）。
 
 ## 最终验收
 
@@ -856,13 +844,13 @@ class RemoteLogCursor:
 - [ ] 让远端 runner 进入阶段 A 的长等待退游/唤醒：远端游戏退出并在到点前重新启动，本地 `status` 在整个过程中保持 `running`，不依赖远程桌面画面；唤醒后任务继续。
 - [ ] Agent 在任务运行中被重启：本地 `status` 显示 `running` 且 `logs_available=false`，`busy=true`，新 `start` 冲突；`stop` 只在身份匹配时结束旧 runner；确认同 PID 但创建时间不同的进程不会被结束；清理后新任务可以启动。
 - [ ] 构造 `start` 响应超时：确认 CLI 不自动重发；用同一个 `--request-id` 重试只返回原 `job_id`，远端没有第二次启动。
-- [ ] 在本地 GUI 设置页选择远端模式并填写隧道 URL（令牌只在启动 GUI 的环境变量中设置）后从仪表盘启动/停止任务：确认界面状态和日志来自远端回执、日志无重复且顺序递增，远端模式下不启动本地 runner、不显示本机截图预览、不刷新本地工作台数据；断开网络后显示“远端失联，任务可能仍在运行”且远端任务未停，恢复后自动续传日志；认证错误时显示“状态未知”而非“已停止”；关闭 GUI 后远端任务继续运行；切回本地模式后原有本地/云启动与日志行为不变。
+- [ ] 在本地 GUI 设置页选择远端模式并填写隧道 URL（令牌只在启动 GUI 的环境变量中设置）后从仪表盘启动任务：确认界面只在 runner 真正开始运行后显示“远端已成功开始运行”并恢复空闲；启动失败/登录失效/超时显示“远端启动失败：…”并恢复空闲，不谎报启动成功；等待期间取消或关闭 GUI 只取消本地等待，远端任务不受影响；GUI 不显示远端日志/进度，不启动本地 runner、不显示本机截图预览、不刷新本地工作台数据；日志、状态、停止用 `remote_ctl.py`；切回本地模式后原有本地/云启动与日志行为不变。
 - [ ] 本地修改四个制造队列和 `cloud_keepalive_interval` 后执行 `start`：确认远端 `status` 不含配置内容但 runner 日志显示使用了请求里的队列/保活间隔；远端 `debug/remote_agent/jobs/<job_id>/user_config.yaml` 的值与请求一致，远端基础 `user_config.yaml` 和本地 `user_config.yaml` 未被修改；若远端基础配置的 `local_launcher_path` 指向一个与本地不同的路径，远端使用的仍是自己的路径。发送缺键/错类型的 `task_config` 返回 400 且不产生 runner。
 
 ## 不在本计划内
 
 - 远程桌面软件窗口的枚举、窗口绑定、远程桌面画面或鼠标键盘的转发/注入，以及直接用远控软件操作远端游戏。
-- NAT 穿透/内网打洞、云端中继服务、账号体系、GUI 多远端设备管理/切换、服务器主动推送（WebSocket/SSE）、远端屏幕画面传输，以及让 GUI 下拉读取远端队列/利润方案文件；本计划只做一个远端端点、轮询回执和日志增量显示。
+- NAT 穿透/内网打洞、云端中继服务、账号体系、GUI 多远端设备管理/切换、服务器主动推送（WebSocket/SSE）、远端屏幕画面传输，以及让 GUI 下拉读取远端队列/利润方案文件；本计划只做一个远端端点；GUI 只确认启动结果/错误，CLI 才查询状态、日志与停止。
 - 远端电脑的自动开机、自动登录/解锁、无人值守会话保持、Agent 自动安装或自动升级；Agent 必须由用户在一个已解锁的交互式桌面会话中启动。
 - 为游戏客户端增加命令行启动参数、绕过启动器登录/更新流程。
 - 自动处理启动器账号登录、更新提示、游戏安全验证弹窗；遇到安全验证仍按现有流程中止并通知。

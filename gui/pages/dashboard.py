@@ -292,10 +292,6 @@ class DashboardPage(ScrollArea):
         self.remote_status_lbl.setWordWrap(True)
         self.remote_status_lbl.setVisible(False)
         layout.addWidget(self.remote_status_lbl)
-        self.remote_connection_lbl = CaptionLabel("", container)
-        self.remote_connection_lbl.setWordWrap(True)
-        self.remote_connection_lbl.setVisible(False)
-        layout.addWidget(self.remote_connection_lbl)
 
         # 4. 4-Bench Live Row (1x4 sleek KPI strip)
         sec_hdr = QHBoxLayout()
@@ -418,7 +414,6 @@ class DashboardPage(ScrollArea):
 
         self.state.task_state_changed.connect(self._on_task_state_changed)
         self.state.remote_status_changed.connect(self._on_remote_status_changed)
-        self.state.remote_connection_changed.connect(self._on_remote_connection_changed)
         self.state.benches_updated.connect(self._refresh_benches)
         self.state.profit_plan_updated.connect(lambda _: self._refresh_benches())
         self.state.stash_alert_updated.connect(self._refresh_stash_alert)
@@ -433,7 +428,6 @@ class DashboardPage(ScrollArea):
         self.snapshot_hint.setStyleSheet(f"color: {pal['muted']};")
         self.preview_meta.setStyleSheet(f"color: {pal['muted']};")
         self.remote_status_lbl.setStyleSheet(f"color: {pal['muted']};")
-        self.remote_connection_lbl.setStyleSheet(f"color: {pal['muted']};")
         self.preview_label.setStyleSheet(
             f"background-color: {pal['subtle_bg']};"
             f"border: 1px solid {pal['subtle_border']};"
@@ -517,7 +511,6 @@ class DashboardPage(ScrollArea):
         remote = self._is_remote_mode()
         native_local = self._is_native_local_mode()
         self.remote_status_lbl.setVisible(remote)
-        self.remote_connection_lbl.setVisible(remote)
         self.chk_auto_preview.setEnabled(not remote)
         self.btn_pv_refresh.setEnabled(not remote)
         self.btn_snap.setEnabled(not remote)
@@ -531,9 +524,6 @@ class DashboardPage(ScrollArea):
             if callable(compose):
                 status = compose()
             self._on_remote_status_changed(status)
-            conn_text = str(getattr(self.state, "_remote_connection_text", "") or "")
-            connected = not conn_text
-            self._on_remote_connection_changed(connected, conn_text)
         else:
             auto_pv = bool(self.state.gui_settings.get("preview_auto_refresh", False))
             self.combo_preview_interval.setEnabled(auto_pv)
@@ -557,21 +547,7 @@ class DashboardPage(ScrollArea):
             return
         self.remote_status_lbl.setVisible(True)
         value = str(text or "").strip()
-        self.remote_status_lbl.setText(f"远端状态：{value or '空闲'}")
-
-    def _on_remote_connection_changed(self, connected: bool, text: str) -> None:
-        if not self._is_remote_mode():
-            self.remote_connection_lbl.setVisible(False)
-            return
-        self.remote_connection_lbl.setVisible(True)
-        detail = str(text or "").strip()
-        if connected:
-            self.remote_connection_lbl.setText(f"远端连接：{detail or '已连接'}")
-            pal = surface_palette()
-            self.remote_connection_lbl.setStyleSheet(f"color: {pal['muted']};")
-        else:
-            self.remote_connection_lbl.setText(f"远端连接：失联 - {detail or '远端失联，任务可能仍在运行'}")
-            self.remote_connection_lbl.setStyleSheet("color: #F59E0B; font-weight: 600;")
+        self.remote_status_lbl.setText(value or "远端状态：空闲")
 
     def _on_env_changed(self, idx: int) -> None:
         self.state.save_gui_settings({"env": "dev" if idx == 1 else "prod"})

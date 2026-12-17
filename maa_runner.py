@@ -31,6 +31,7 @@ from maa.toolkit import Toolkit
 
 from agent.actions import BlackSiteCraftOrchestrator, BlackSiteFetchProfitsAction
 from agent.craft_service import load_user_config
+from agent.remote_protocol import REMOTE_STARTED_MARKER
 from agent.launcher_ocr import MaaTextLocator
 from agent.local_game import (
     LocalGameConfig,
@@ -618,6 +619,7 @@ def main() -> int:
         pipeline_override = _build_override(cycle_idx)
         orchestrator.last_sleep_request = None
         print(f"[Runner][{args.env.upper()}] 开始执行任务: {args.task} (override={pipeline_override})")
+        print(f"{REMOTE_STARTED_MARKER} task={args.task}", flush=True)
         job = tasker.post_task(args.task, pipeline_override)
         detail = job.wait().get()
 

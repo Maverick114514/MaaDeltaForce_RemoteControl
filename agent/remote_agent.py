@@ -25,6 +25,7 @@ import yaml
 from agent.remote_protocol import (
     MAX_BODY_BYTES,
     PROTOCOL_VERSION,
+    REMOTE_STARTED_MARKER,
     RemoteProtocolError,
     build_runner_argv,
     merge_effective_user_config,
@@ -42,6 +43,7 @@ _JOB_FIELDS = (
     "request_id",
     "task",
     "env",
+    "started",
     "runner_pid",
     "runner_create_time",
     "state",
@@ -54,6 +56,7 @@ _PUBLIC_JOB_FIELDS = (
     "job_id",
     "task",
     "env",
+    "started",
     "started_at",
     "finished_at",
     "exit_code",
@@ -210,6 +213,7 @@ class JobManager:
             return {
                 "state": self._state,
                 "busy": self._state in (_RUNNING, _STOPPING),
+                "started": bool(self._job and self._job.get("started")),
                 "job": self._public_job_locked(),
             }
 
@@ -259,6 +263,7 @@ class JobManager:
             "request_id": request_id,
             "task": normalized["task"],
             "env": normalized["env"],
+            "started": False,
             "runner_pid": None,
             "runner_create_time": None,
             "state": _RUNNING,
@@ -369,6 +374,9 @@ class JobManager:
                     seq = self._next_log_seq
                     self._next_log_seq += 1
                     self._logs.append((seq, text))
+                    if text.startswith(REMOTE_STARTED_MARKER) and not self._job.get("started"):
+                        self._job["started"] = True
+                        self._persist_locked()
         except Exception:
             pass
         finally:
@@ -607,6 +615,7 @@ class JobManager:
                 self._persist_locked()
                 return
             job = {key: raw_job.get(key) for key in _JOB_FIELDS}
+            job["started"] = bool(raw_job.get("started"))
             job["job_id"] = str(job["job_id"])
             job["request_id"] = str(job.get("request_id") or "")
             state = raw_job.get("state")
@@ -627,6 +636,7 @@ class JobManager:
                 )
                 if matches:
                     job["state"] = _RUNNING
+                    job["started"] = True
                     self._job = job
                     self._state = _RUNNING
                     self._logs_available = False

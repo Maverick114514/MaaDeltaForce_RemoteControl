@@ -195,7 +195,7 @@ class SettingsPage(ScrollArea):
 
         c_run_mode = SettingsRowCard(
             "运行方式",
-            "本地 / 云游戏使用本机控制器；远端 Agent 通过受控指令包让远端电脑执行任务，本机只显示回执与日志，不显示远端画面",
+            "本地 / 云游戏使用本机控制器；远端 Agent 通过受控指令包让远端电脑执行任务，本机只显示启动结果与错误信息，不显示远端画面或日志",
             container,
         )
         self.combo_run_mode = ComboBox(c_run_mode)

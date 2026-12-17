@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 PROTOCOL_VERSION = 1
 CONFIG_SCHEMA_VERSION = 1
 MAX_BODY_BYTES = 64 * 1024
+REMOTE_STARTED_MARKER = "[DFMAA] STARTED"
 
 ALLOWED_TASKS = frozenset(
     {

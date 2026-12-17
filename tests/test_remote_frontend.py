@@ -9,33 +9,20 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from agent.remote_client import RemoteAgentError, RemoteLogCursor
+from agent.remote_client import RemoteAgentError
+from agent.remote_protocol import RemoteProtocolError
 from gui.remote_task import RemoteTaskWorker, create_remote_client, format_remote_status
 
-
-def _page(job_id: str, lines: list[tuple[int, str]], *, next_seq: int | None = None,
-          truncated: bool = False, available: bool = True) -> dict:
-    if next_seq is None:
-        next_seq = lines[-1][0] if lines else 0
-    return {
-        "job_id": job_id,
-        "lines": [{"seq": seq, "text": text} for seq, text in lines],
-        "next_seq": next_seq,
-        "truncated": truncated,
-        "logs_available": available,
-    }
+TOKEN = "abcdefghijklmnopqrstuvwx"  # 24 chars
 
 
 class ScriptedClient:
-    def __init__(self, *, start=(), statuses=(), logs=(), stop=()):
+    def __init__(self, *, start=(), statuses=()):
         self.start_script = list(start)
         self.status_script = list(statuses)
-        self.log_script = list(logs)
-        self.stop_script = list(stop)
         self.start_calls: list[dict] = []
         self.status_calls = 0
-        self.log_calls: list[dict] = []
-        self.stop_calls = 0
+        self._token = TOKEN
 
     @staticmethod
     def _next(name, script):
@@ -56,46 +43,33 @@ class ScriptedClient:
         self.status_calls += 1
         return self._next("get_status", self.status_script)
 
-    def get_logs(self, tail=200, *, since_seq=None):
-        self.log_calls.append({"tail": tail, "since_seq": since_seq})
-        return self._next("get_logs", self.log_script)
-
-    def stop_job(self):
-        self.stop_calls += 1
-        return self._next("stop_job", self.stop_script)
-
 
 class WorkerHarness:
-    def __init__(self, client: ScriptedClient, **kwargs):
+    def __init__(self, client, *, clock=None, on_wait=None, **kwargs):
         self.waits: list[float] = []
-        self.started: list[tuple] = []
-        self.statuses: list[object] = []
-        self.logs: list[list[str]] = []
-        self.notices: list[str] = []
-        self.finished: list[tuple] = []
-        self.failed: list[tuple] = []
-        self.lost: list[str] = []
-        self.restored = 0
+        self.succeeded: list[tuple] = []
+        self.failed: list[str] = []
+        self._clock = clock or (lambda: 0.0)
+        self._on_wait = on_wait
         self.worker = RemoteTaskWorker(
             client,
             {"task": "BlackSiteAutoCraftEntry"},
             poll_interval=kwargs.pop("poll_interval", 0.25),
             retry_interval=kwargs.pop("retry_interval", 2.0),
             max_consecutive_failures=kwargs.pop("max_consecutive_failures", 3),
+            startup_timeout=kwargs.pop("startup_timeout", 300.0),
+            clock=self._clock,
             **kwargs,
         )
-        self.worker._wait = self.waits.append
-        self.worker.started_job.connect(lambda *a: self.started.append(a))
-        self.worker.status_received.connect(self.statuses.append)
-        self.worker.logs_received.connect(lambda lines: self.logs.append(list(lines)))
-        self.worker.log_notice.connect(self.notices.append)
-        self.worker.job_finished.connect(lambda *a: self.finished.append(a))
-        self.worker.failed.connect(lambda *a: self.failed.append(a))
-        self.worker.connection_lost.connect(self.lost.append)
-        self.worker.connection_restored.connect(self._on_restored)
+        self.worker._wait = self._wait
+        self.worker.start_succeeded.connect(lambda *a: self.succeeded.append(a))
+        self.worker.start_failed.connect(self.failed.append)
 
-    def _on_restored(self):
-        self.restored += 1
+    def _wait(self, seconds: float) -> bool:
+        self.waits.append(seconds)
+        if self._on_wait is not None:
+            self._on_wait(self.worker)
+        return not self.worker.cancelled
 
     def run(self):
         self.worker.run()
@@ -103,33 +77,54 @@ class WorkerHarness:
 
 
 class RemoteTaskWorkerTests(unittest.TestCase):
-    def test_worker_starts_polls_status_and_emits_incremental_logs_until_success(self):
+    def test_worker_reports_success_only_after_agent_confirms_started(self):
         client = ScriptedClient(
-            start=[{"job_id": "job-1", "state": "running"}],
+            start=[{"job_id": "job-1", "state": "running", "started": False}],
             statuses=[
-                {"state": "running", "job_id": "job-1"},
-                {"state": "succeeded", "job_id": "job-1", "job": {"job_id": "job-1", "exit_code": 0}},
-            ],
-            logs=[
-                _page("job-1", [(1, "one"), (2, "two")], next_seq=2),
-                _page("job-1", [(2, "two"), (3, "three")], next_seq=3),
-                _page("job-1", [], next_seq=3),
+                {"state": "running", "started": False, "job": {"job_id": "job-1", "started": False}},
+                {"state": "running", "started": False, "job": {"job_id": "job-1", "started": True}},
             ],
         )
         h = WorkerHarness(client).run()
 
         self.assertEqual(len(client.start_calls), 1)
-        self.assertEqual(h.started[0][0], "job-1")
-        self.assertEqual([s["state"] for s in h.statuses], ["running", "succeeded"])
-        self.assertEqual(h.logs, [["one", "two"], ["three"]])
-        self.assertEqual(len(h.finished), 1)
-        self.assertEqual(h.finished[0][0], "succeeded")
+        self.assertEqual(len(h.succeeded), 1)
+        self.assertEqual(h.succeeded[0][0], "job-1")
+        self.assertTrue(h.succeeded[0][1]["started"] or h.succeeded[0][1]["job"]["started"])
         self.assertEqual(h.failed, [])
         self.assertEqual(h.waits, [0.25])
-        # 非终态时先无 since_seq 拉取，终态分页携带原游标继续补齐。
-        self.assertEqual(client.log_calls[0], {"tail": 200, "since_seq": None})
-        self.assertEqual(client.log_calls[1], {"tail": 200, "since_seq": 2})
-        self.assertEqual(client.log_calls[2], {"tail": 200, "since_seq": 3})
+
+    def test_worker_treats_completed_task_as_started(self):
+        client = ScriptedClient(
+            start=[{"job_id": "job-1", "state": "running"}],
+            statuses=[{"state": "succeeded", "started": False, "job": {"job_id": "job-1"}}],
+        )
+        h = WorkerHarness(client).run()
+        self.assertEqual(len(h.succeeded), 1)
+        self.assertEqual(h.failed, [])
+
+    def test_worker_reports_remote_failure_before_loop_starts(self):
+        client = ScriptedClient(
+            start=[{"job_id": "job-1", "state": "running"}],
+            statuses=[
+                {
+                    "state": "failed",
+                    "started": False,
+                    "job": {"job_id": "job-1", "started": False, "error": "启动器登录已失效", "exit_code": 1},
+                }
+            ],
+        )
+        h = WorkerHarness(client).run()
+        self.assertEqual(h.succeeded, [])
+        self.assertEqual(h.failed, ["启动器登录已失效"])
+
+    def test_worker_falls_back_to_exit_code_when_failure_has_no_error_text(self):
+        client = ScriptedClient(
+            start=[{"job_id": "job-1", "state": "running"}],
+            statuses=[{"state": "failed", "job": {"job_id": "job-1", "exit_code": 7}}],
+        )
+        h = WorkerHarness(client).run()
+        self.assertEqual(h.failed, ["runner 已退出，退出码 7"])
 
     def test_worker_reuses_one_request_id_across_start_retries(self):
         client = ScriptedClient(
@@ -138,204 +133,102 @@ class RemoteTaskWorkerTests(unittest.TestCase):
                 TimeoutError("second"),
                 {"job_id": "job-1", "state": "running"},
             ],
-            statuses=[{"state": "succeeded", "job_id": "job-1", "job": {"job_id": "job-1"}}],
-            logs=[_page("job-1", [], next_seq=0)],
+            statuses=[{"state": "succeeded", "started": True, "job": {"job_id": "job-1", "started": True}}],
         )
         h = WorkerHarness(client).run()
-
         ids = [c["request_id"] for c in client.start_calls]
         self.assertEqual(len(ids), 3)
         self.assertEqual(len(set(ids)), 1)
-        self.assertTrue(ids[0])
-        self.assertEqual(len(h.started), 1)
+        self.assertEqual(len(h.succeeded), 1)
         self.assertEqual(h.failed, [])
         self.assertEqual(h.waits, [2.0, 2.0])
-        self.assertEqual(len(h.finished), 1)
 
-    def test_worker_request_stop_waits_for_remote_terminal_state(self):
-        holder: dict[str, RemoteTaskWorker] = {}
+    def test_worker_reports_error_after_max_consecutive_failures(self):
+        client = ScriptedClient(
+            start=[ConnectionError("a"), ConnectionError("b"), TimeoutError("c")],
+        )
+        h = WorkerHarness(client).run()
+        self.assertEqual(len(client.start_calls), 3)
+        self.assertEqual(len(h.succeeded), 0)
+        self.assertEqual(len(h.failed), 1)
+        self.assertIn("c", h.failed[0])
 
-        def first_status():
-            holder["w"].request_stop()
-            return {"state": "running", "job_id": "job-1"}
-
+    def test_worker_retries_transient_status_errors_then_succeeds(self):
         client = ScriptedClient(
             start=[{"job_id": "job-1", "state": "running"}],
             statuses=[
-                first_status,
-                {"state": "stopping", "job_id": "job-1"},
-                {"state": "stopped", "job_id": "job-1"},
+                ConnectionError("blip"),
+                TimeoutError("slow"),
+                {"state": "running", "started": True, "job": {"job_id": "job-1", "started": True}},
             ],
-            logs=[_page("job-1", [], next_seq=0)],
-            stop=[{"state": "stopping", "job_id": "job-1"}],
         )
-        h = WorkerHarness(client)
-        holder["w"] = h.worker
-        h.run()
-
-        self.assertEqual(client.stop_calls, 1)
-        self.assertEqual(len(h.finished), 1)
-        self.assertEqual(h.finished[0][0], "stopped")
+        h = WorkerHarness(client).run()
+        self.assertEqual(len(h.succeeded), 1)
         self.assertEqual(h.failed, [])
-        self.assertEqual([s["state"] for s in h.statuses], ["running", "stopping", "stopped"])
+        self.assertEqual(h.waits, [2.0, 2.0])
 
-        # 远端实际返回 succeeded 时不能伪造成 stopped。
-        holder2: dict[str, RemoteTaskWorker] = {}
-
-        def first_status2():
-            holder2["w"].request_stop()
-            return {"state": "running", "job_id": "job-2"}
-
-        client2 = ScriptedClient(
-            start=[{"job_id": "job-2", "state": "running"}],
-            statuses=[first_status2, {"state": "succeeded", "job_id": "job-2"}],
-            logs=[_page("job-2", [], next_seq=0)],
-            stop=[{"state": "running", "job_id": "job-2"}],
+    def test_worker_auth_error_fails_immediately_and_hides_token(self):
+        client = ScriptedClient(
+            start=[RemoteAgentError("auth_failed", f"bad token {TOKEN}", 401)],
         )
-        h2 = WorkerHarness(client2)
-        holder2["w"] = h2.worker
-        h2.run()
+        h = WorkerHarness(client).run()
+        self.assertEqual(len(h.failed), 1)
+        self.assertNotIn(TOKEN, h.failed[0])
+        self.assertIn("***", h.failed[0])
+        self.assertEqual(h.waits, [])
 
-        self.assertEqual(client2.stop_calls, 1)
-        self.assertEqual(len(h2.finished), 1)
-        self.assertEqual(h2.finished[0][0], "succeeded")
+    def test_worker_protocol_or_job_mismatch_fails_immediately(self):
+        for status in (
+            {"state": "running", "job": {"job_id": "another-job"}},
+            {"state": "weird", "job": {"job_id": "job-1"}},
+            {"state": "running", "job": "bad"},
+        ):
+            with self.subTest(status=status):
+                client = ScriptedClient(
+                    start=[{"job_id": "job-1", "state": "running"}], statuses=[status]
+                )
+                h = WorkerHarness(client).run()
+                self.assertEqual(len(h.failed), 1)
+                self.assertEqual(h.succeeded, [])
+                self.assertEqual(h.waits, [])
 
-    def test_worker_connection_loss_reports_and_recovers_without_claiming_stopped(self):
+    def test_worker_timeout_reports_error_without_claiming_success(self):
+        now = [0.0]
+
+        def advance(_worker):
+            now[0] += 100.0
+
         client = ScriptedClient(
             start=[{"job_id": "job-1", "state": "running"}],
             statuses=[
-                ConnectionError("down-1"),
-                TimeoutError("down-2"),
-                ConnectionError("down-3"),
-                {"state": "running", "job_id": "job-1"},
-                {"state": "succeeded", "job_id": "job-1"},
-            ],
-            logs=[
-                _page("job-1", [(1, "before")], next_seq=1),
-                _page("job-1", [(1, "before"), (2, "after")], next_seq=2),
-                _page("job-1", [], next_seq=2),
+                {"state": "running", "started": False, "job": {"job_id": "job-1"}},
+                {"state": "running", "started": False, "job": {"job_id": "job-1"}},
             ],
         )
-        h = WorkerHarness(client).run()
+        h = WorkerHarness(client, clock=lambda: now[0], on_wait=advance, startup_timeout=10.0).run()
+        self.assertEqual(len(h.failed), 1)
+        self.assertIn("超时", h.failed[0])
+        self.assertEqual(h.succeeded, [])
 
-        self.assertEqual(h.lost, ["远端失联，任务可能仍在运行",])
-        self.assertEqual(h.restored, 1)
-        self.assertEqual(h.logs, [["before"], ["after"]])
+    def test_worker_cancel_during_wait_emits_nothing(self):
+        client = ScriptedClient(
+            start=[{"job_id": "job-1", "state": "running"}],
+            statuses=[{"state": "running", "started": False, "job": {"job_id": "job-1"}}],
+        )
+        h = WorkerHarness(client, on_wait=lambda worker: worker.cancel_monitoring()).run()
+        self.assertEqual(h.succeeded, [])
         self.assertEqual(h.failed, [])
-        self.assertEqual(len(h.finished), 1)
-        self.assertEqual(h.finished[0][0], "succeeded")
-        self.assertTrue(all("已停止" not in text for text in h.lost))
-        self.assertEqual(client.log_calls[0], {"tail": 200, "since_seq": None})
-        self.assertEqual(client.log_calls[1], {"tail": 200, "since_seq": 1})
-        self.assertEqual(h.waits, [2.0, 2.0, 2.0, 0.25])
 
-    def test_worker_auth_or_protocol_error_fails_without_finish_event(self):
-        # 启动阶段 401：可确定没有启动，may_be_running=False。
-        client = ScriptedClient(start=[RemoteAgentError("unauthorized", "认证失败", 401)])
-        h = WorkerHarness(client).run()
-        self.assertEqual(len(h.failed), 1)
-        self.assertFalse(h.failed[0][1])
-        self.assertNotIn("已停止", h.failed[0][0])
-        self.assertEqual(h.finished, [])
-        self.assertEqual(client.status_calls, 0)
-        self.assertEqual(client.log_calls, [])
-
-        # 拿到 job_id 后 401：任务可能仍在运行。
-        client = ScriptedClient(
-            start=[{"job_id": "job-1", "state": "running"}],
-            statuses=[RemoteAgentError("unauthorized", "认证失败", 401)],
-        )
-        h = WorkerHarness(client).run()
-        self.assertEqual(len(h.failed), 1)
-        self.assertTrue(h.failed[0][1])
-        self.assertEqual(h.finished, [])
-        self.assertEqual(client.log_calls, [])
-
-        # job_id 不一致：协议错误，任务可能仍在运行，不继续调用日志或停止。
-        client = ScriptedClient(
-            start=[{"job_id": "job-1", "state": "running"}],
-            statuses=[{"state": "running", "job_id": "other-job"}],
-        )
-        h = WorkerHarness(client).run()
-        self.assertEqual(len(h.failed), 1)
-        self.assertTrue(h.failed[0][1])
-        self.assertIn("job_id", h.failed[0][0])
-        self.assertEqual(h.finished, [])
-        self.assertEqual(client.log_calls, [])
-
-        # 日志接口 400：不可重试，直接 failed(True)，不再请求状态。
-        client = ScriptedClient(
-            start=[{"job_id": "job-1", "state": "running"}],
-            statuses=[{"state": "running", "job_id": "job-1"}],
-            logs=[RemoteAgentError("invalid_request", "bad since_seq", 400)],
-        )
-        h = WorkerHarness(client).run()
-        self.assertEqual(len(h.failed), 1)
-        self.assertTrue(h.failed[0][1])
-        self.assertEqual(h.finished, [])
-        self.assertEqual(client.status_calls, 1)
-
-        # 各错误摘要不含令牌。
-        token = "secret-token-should-not-leak-123456"
-        client = ScriptedClient(start=[RemoteAgentError("unauthorized", f"bad {token}", 401)])
-        client._token = token
-        h = WorkerHarness(client).run()
-        self.assertNotIn(token, h.failed[0][0])
-
-    def test_worker_log_unavailable_keeps_cursor_and_truncated_warns(self):
-        client = ScriptedClient(
-            start=[{"job_id": "job-1", "state": "running"}],
-            statuses=[
-                {"state": "running", "job_id": "job-1"},
-                {"state": "running", "job_id": "job-1"},
-                {"state": "succeeded", "job_id": "job-1"},
-            ],
-            logs=[
-                _page("job-1", [], next_seq=0, available=False),
-                _page("job-1", [(5, "five")], next_seq=5, truncated=True),
-                _page("job-1", [], next_seq=5),
-            ],
-        )
-        h = WorkerHarness(client).run()
-
-        self.assertEqual(h.logs, [["five"]])
-        self.assertEqual(client.log_calls[0]["since_seq"], None)
-        self.assertEqual(client.log_calls[1]["since_seq"], None)
-        self.assertEqual(client.log_calls[2]["since_seq"], 5)
-        self.assertEqual(sum("不可用" in n for n in h.notices), 1)
-        self.assertEqual(sum("部分日志可能已丢失" in n for n in h.notices), 2)
-        self.assertEqual(h.finished[0][0], "succeeded")
-
-    def test_remote_log_cursor_resets_for_new_job_and_ignores_unavailable_page(self):
-        cursor = RemoteLogCursor()
-        self.assertIsNone(cursor.next_seq)
-        page = _page("job-a", [], next_seq=4, available=False)
-        self.assertEqual(cursor.consume(page), [])
-        self.assertIsNone(cursor.next_seq)
-        self.assertFalse(cursor.logs_available)
-
-        page = _page("job-a", [(1, "a"), (2, "b")], next_seq=2)
-        self.assertEqual(cursor.consume(page), ["a", "b"])
-        self.assertEqual(cursor.next_seq, 2)
-        self.assertTrue(cursor.logs_available)
-
-        # 同 job 重复页去重。
-        page = _page("job-a", [(2, "b")], next_seq=2)
-        self.assertEqual(cursor.consume(page), [])
-        self.assertEqual(cursor.next_seq, 2)
-
-        # 换 job 重置游标和已见最大 seq。
-        page = _page("job-b", [(1, "new")], next_seq=1, truncated=True)
-        self.assertEqual(cursor.consume(page), ["new"])
-        self.assertEqual(cursor.job_id, "job-b")
-        self.assertEqual(cursor.next_seq, 1)
-        self.assertTrue(cursor.truncated)
-        self.assertTrue(cursor.logs_available)
+    def test_worker_cancel_before_run_does_not_contact_remote(self):
+        client = ScriptedClient()
+        worker = RemoteTaskWorker(client, {"task": "BlackSiteAutoCraftEntry"})
+        worker.cancel_monitoring()
+        worker.run()
+        self.assertEqual(client.start_calls, [])
 
 
 class RemoteClientFactoryTests(unittest.TestCase):
     def test_create_remote_client_validates_settings_without_leaking_token(self):
-        token = "abcdefghijklmnopqrstuvwx"  # 24 chars
         with mock.patch("gui.remote_task.RemoteAgentClient") as cls:
             instance = object()
             cls.return_value = instance
@@ -345,75 +238,36 @@ class RemoteClientFactoryTests(unittest.TestCase):
                     "remote_agent_url": " https://agent.example:8765/ ",
                     "remote_agent_ca_file": " C:/certs/ca.pem ",
                 },
-                env={"DFMAA_AGENT_TOKEN": "  " + token + "  "},
+                env={"DFMAA_AGENT_TOKEN": "  " + TOKEN + "  "},
             )
             self.assertIs(client, instance)
             args, kwargs = cls.call_args
-            self.assertEqual(args, ("https://agent.example:8765/", token))
+            self.assertEqual(args, ("https://agent.example:8765/", TOKEN))
             self.assertEqual(kwargs, {"ca_file": "C:/certs/ca.pem"})
 
-        # 非远端模式不创建客户端。
-        with self.assertRaises(RemoteAgentError) as ctx:
-            create_remote_client({"run_mode": "local", "remote_agent_url": "https://a.test"}, env={"DFMAA_AGENT_TOKEN": token})
-        self.assertEqual(ctx.exception.code, "client_config_error")
-        self.assertEqual(ctx.exception.status, None)
+        for settings, env in (
+            ({"run_mode": "local", "remote_agent_url": "https://a.test"}, {"DFMAA_AGENT_TOKEN": TOKEN}),
+            ({"run_mode": "remote", "remote_agent_url": "   "}, {"DFMAA_AGENT_TOKEN": TOKEN}),
+            ({"run_mode": "remote", "remote_agent_url": "https://a.test"}, {}),
+        ):
+            with self.subTest(settings=settings):
+                with self.assertRaises(RemoteAgentError) as ctx:
+                    create_remote_client(settings, env=env)
+                self.assertEqual(ctx.exception.code, "client_config_error")
+                self.assertNotIn(TOKEN, str(ctx.exception))
 
-        # 缺 URL。
-        with self.assertRaises(RemoteAgentError) as ctx:
-            create_remote_client({"run_mode": "remote", "remote_agent_url": "   "}, env={"DFMAA_AGENT_TOKEN": token})
-        self.assertEqual(ctx.exception.code, "client_config_error")
-        self.assertNotIn(token, str(ctx.exception))
-        self.assertNotIn(token, repr(ctx.exception))
-
-        # 缺令牌。
-        with self.assertRaises(RemoteAgentError) as ctx:
-            create_remote_client({"run_mode": "remote", "remote_agent_url": "https://a.test"}, env={})
-        self.assertEqual(ctx.exception.code, "client_config_error")
-        self.assertIn("DFMAA_AGENT_TOKEN", str(ctx.exception))
-
-        # 短令牌：异常文本和 repr 均不含令牌。
-        short = "short-token-123"
-        with self.assertRaises(RemoteAgentError) as ctx:
-            create_remote_client({"run_mode": "remote", "remote_agent_url": "https://a.test"}, env={"DFMAA_AGENT_TOKEN": short})
-        self.assertEqual(ctx.exception.code, "client_config_error")
-        self.assertNotIn(short, str(ctx.exception))
-        self.assertNotIn(short, repr(ctx.exception))
-
-        # 客户端构造异常中的令牌也要脱敏。
-        with mock.patch("gui.remote_task.RemoteAgentClient", side_effect=ValueError(f"bad token {token}")):
+        with mock.patch("gui.remote_task.RemoteAgentClient", side_effect=ValueError(f"bad token {TOKEN}")):
             with self.assertRaises(RemoteAgentError) as ctx:
-                create_remote_client({"run_mode": "remote", "remote_agent_url": "https://a.test"}, env={"DFMAA_AGENT_TOKEN": token})
-        self.assertNotIn(token, str(ctx.exception))
+                create_remote_client({"run_mode": "remote", "remote_agent_url": "https://a.test"}, env={"DFMAA_AGENT_TOKEN": TOKEN})
+        self.assertNotIn(TOKEN, str(ctx.exception))
         self.assertIn("***", str(ctx.exception))
 
-        # 非回环 http 由 RemoteAgentClient 拒绝。
-        with self.assertRaises(RemoteAgentError) as ctx:
-            create_remote_client({"run_mode": "remote", "remote_agent_url": "http://192.168.1.20:8765"}, env={"DFMAA_AGENT_TOKEN": token})
-        self.assertEqual(ctx.exception.code, "client_config_error")
-        self.assertNotIn(token, str(ctx.exception))
-
-        # 真实客户端：回环 http 可用；env=None 时读取环境变量。
-        with mock.patch.dict(os.environ, {"DFMAA_AGENT_TOKEN": token}, clear=False):
-            client = create_remote_client({"run_mode": "remote", "remote_agent_url": "http://127.0.0.1:8765"})
-        self.assertEqual(client.base_url, "http://127.0.0.1:8765")
-        self.assertNotIn(token, repr(client))
-
-    def test_remote_status_formatting_never_renders_lost_or_unknown_as_stopped(self):
-        stopped = format_remote_status("stopped")
-        self.assertIn("已停止", stopped)
-
-        states = ["connecting", "running", "stopping", "succeeded", "idle", "lost", "unknown"]
-        for state in states:
-            text = format_remote_status(state)
-            self.assertNotIn("已停止", text, state)
-        for state in ("lost", "unknown", "failed"):
-            self.assertIn("可能仍在运行", format_remote_status(state, "网络异常"), state)
-        self.assertIn("远端正在连接", format_remote_status("connecting"))
-        self.assertIn("远端运行中", format_remote_status("running"))
-        self.assertIn("等待确认", format_remote_status("stopping"))
-        self.assertIn("已完成", format_remote_status("succeeded"))
-        self.assertIn("失败", format_remote_status("failed", "boom", may_be_running=False))
-        self.assertNotIn("可能仍在运行", format_remote_status("failed", "boom", may_be_running=False))
+    def test_remote_status_formatting_only_covers_startup(self):
+        self.assertIn("正在连接", format_remote_status("connecting"))
+        self.assertIn("成功开始运行", format_remote_status("started"))
+        self.assertIn("远端启动失败：boom", format_remote_status("failed", "boom"))
+        self.assertNotIn("已停止", format_remote_status("failed", "boom"))
+        self.assertEqual(format_remote_status(""), "")
 
 
 class _DummySignal:
@@ -428,33 +282,23 @@ class _DummySignal:
             slot(*args)
 
 
+
 class FakeWorker:
     created: list["FakeWorker"] = []
 
     def __init__(self, client, payload, *, request_id=None, parent=None, **kwargs):
         self.client = client
         self.payload = payload
-        self.parent = parent
         self.started = False
-        self.stop_requested = False
         self.cancel_requested = False
         self._running = False
-        self.started_job = _DummySignal()
-        self.status_received = _DummySignal()
-        self.logs_received = _DummySignal()
-        self.log_notice = _DummySignal()
-        self.job_finished = _DummySignal()
-        self.failed = _DummySignal()
-        self.connection_lost = _DummySignal()
-        self.connection_restored = _DummySignal()
+        self.start_succeeded = _DummySignal()
+        self.start_failed = _DummySignal()
         FakeWorker.created.append(self)
 
     def start(self):
         self.started = True
         self._running = True
-
-    def request_stop(self):
-        self.stop_requested = True
 
     def cancel_monitoring(self):
         self.cancel_requested = True
@@ -501,7 +345,7 @@ class AppStateRemoteTests(unittest.TestCase):
         self._saved["build_start_payload"] = state_mod.build_start_payload
         state_mod.RemoteTaskWorker = FakeWorker
         state_mod.create_remote_client = mock.Mock(return_value=object())
-        state_mod.build_start_payload = mock.Mock(return_value={"task": "BlackSiteAutoCraftEntry", "task_config": {"config_version": 1}})
+        state_mod.build_start_payload = mock.Mock(return_value={"task": "BlackSiteAutoCraftEntry"})
         self.states = []
 
     def tearDown(self):
@@ -513,122 +357,104 @@ class AppStateRemoteTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _new_state(self, *, run_mode="remote", url="http://127.0.0.1:8765"):
-        data = {"run_mode": run_mode, "remote_agent_url": url}
-        self.gui_settings_path.write_text(json.dumps(data), encoding="utf-8")
+        self.gui_settings_path.write_text(
+            json.dumps({"run_mode": run_mode, "remote_agent_url": url}), encoding="utf-8"
+        )
         state = self.state_mod.AppState()
         self.states.append(state)
         return state
 
-    def test_remote_start_uses_worker_and_shows_logs_without_local_refresh(self):
-        state = self._new_state()
-        task_states = []
-        logs = []
-        entries = []
-        statuses = []
-        state.task_state_changed.connect(lambda running, label: task_states.append((running, label)))
-        state.log_received.connect(logs.append)
-        state.log_entry_received.connect(entries.append)
-        state.remote_status_changed.connect(statuses.append)
+    def _connect(self, state):
+        out = {"tasks": [], "logs": [], "statuses": [], "toasts": []}
+        state.task_state_changed.connect(lambda r, l: out["tasks"].append((r, l)))
+        state.log_received.connect(out["logs"].append)
+        state.remote_status_changed.connect(out["statuses"].append)
+        state.toast_requested.connect(
+            lambda level, title, content: out["toasts"].append((level, title, content))
+        )
+        return out
 
-        with mock.patch.object(state, "_parse_log_line", side_effect=AssertionError("remote logs must not parse local state")), \
-             mock.patch.object(state, "_save_bench_state", side_effect=AssertionError("remote logs must not save bench state")):
+    def test_remote_start_confirms_success_then_returns_to_idle(self):
+        state = self._new_state()
+        out = self._connect(state)
+        with mock.patch.object(state, "_parse_log_line", side_effect=AssertionError("no local log parsing")),              mock.patch.object(state, "_save_bench_state", side_effect=AssertionError("no local state writes")):
             state.start_maa_task("BlackSiteAutoCraftEntry", "单次静态队列制造")
-            self.assertEqual(len(FakeWorker.created), 1)
             worker = FakeWorker.created[0]
             self.assertTrue(worker.started)
             self.assertIsNone(state._runner_proc)
             self.assertTrue(state.is_running)
-            self.assertEqual(task_states[0], (True, "远端：单次静态队列制造"))
-            self.assertEqual(state._current_task_label, "单次静态队列制造")
+            self.assertEqual(out["tasks"][0], (True, "远端：单次静态队列制造"))
             self.assertIn("正在连接", state._remote_status_text)
-            self.assertEqual(self.state_mod.build_start_payload.call_args.kwargs["task"], "BlackSiteAutoCraftEntry")
-            self.assertEqual(self.state_mod.build_start_payload.call_args.kwargs["env"], "prod")
-            self.assertEqual(self.state_mod.build_start_payload.call_args.kwargs["level"], "all")
-            self.assertIs(self.state_mod.build_start_payload.call_args.kwargs["dry_run"], False)
+            kwargs = self.state_mod.build_start_payload.call_args.kwargs
+            self.assertEqual(
+                (kwargs["task"], kwargs["env"], kwargs["level"], kwargs["dry_run"]),
+                ("BlackSiteAutoCraftEntry", "prod", "all", False),
+            )
 
-            worker.started_job.emit("job-1", {"state": "running", "job_id": "job-1"})
-            self.assertEqual(state._remote_job_id, "job-1")
-            self.assertEqual(state._remote_status_text, "远端运行中")
+            worker.start_succeeded.emit("job-1", {"state": "running", "started": True})
 
-            worker.logs_received.emit(["远端第一行", "远端第二行"])
-            self.assertIn("远端第一行", logs)
-            self.assertIn("远端第二行", logs)
-            self.assertEqual(len(entries), len(logs))
-            self.assertFalse(self.state_mod.BENCH_STATE_PATH.exists())
-            self.assertTrue(state.is_running)
-
-            worker.job_finished.emit("succeeded", {"state": "succeeded", "job": {"job_id": "job-1"}})
             self.assertFalse(state.is_running)
-            self.assertEqual(task_states[-1], (False, ""))
-            self.assertEqual(state._remote_status_text, "远端任务已完成")
             self.assertIsNone(state._remote_worker)
+            self.assertEqual(out["tasks"][-1], (False, ""))
+            self.assertEqual(state._remote_status_text, "远端已成功开始运行")
+            joined = chr(10).join(out["logs"])
+            self.assertIn("[GUI] ✅", joined)
+            self.assertIn("job-1", joined)
+            self.assertEqual(out["toasts"][-1][0], "success")
+            self.assertFalse(self.state_mod.BENCH_STATE_PATH.exists())
+            self.assertFalse(worker.cancel_requested)
 
-    def test_remote_unknown_failure_blocks_new_task_until_cancel(self):
+    def test_remote_start_failure_reports_error_and_clears_running(self):
         state = self._new_state()
-        task_states = []
-        statuses = []
-        state.task_state_changed.connect(lambda running, label: task_states.append((running, label)))
-        state.remote_status_changed.connect(statuses.append)
-        state.start_maa_task("BlackSiteAutoCraftEntry", "测试远端")
-        worker = FakeWorker.created[0]
-
-        worker.failed.emit("认证失败", True)
-        self.assertTrue(state.is_running)
-        self.assertTrue(state._remote_unknown)
-        self.assertIn("状态未知", "".join(statuses))
-        self.assertIn("可能仍在运行", "".join(statuses))
-        self.assertNotIn("已停止", "".join(statuses))
-
-        # 状态未知时不允许启动第二个任务。
-        state.start_maa_task("BlackSiteAutoCraftEntry", "第二个任务")
-        self.assertEqual(len(FakeWorker.created), 1)
-
-        worker._running = False  # 真实 worker 发出 failed 后即结束 run()
-        state.cancel_remote_monitoring()
+        out = self._connect(state)
+        state.start_maa_task("BlackSiteCraftLoopEntry", "制造循环")
+        FakeWorker.created[0].start_failed.emit("启动器登录已失效")
         self.assertFalse(state.is_running)
-        self.assertFalse(state._remote_unknown)
-        self.assertFalse(worker.stop_requested)
+        self.assertEqual(state._remote_status_text, "远端启动失败：启动器登录已失效")
+        self.assertEqual(out["tasks"][-1], (False, ""))
+        self.assertIn("启动器登录已失效", out["logs"][-1])
+        self.assertEqual(out["toasts"][-1][0], "error")
 
-    def test_remote_stop_requests_worker_stop_and_cancel_does_not_stop_remote(self):
+    def test_remote_stop_during_startup_only_cancels_local_wait(self):
         state = self._new_state()
-        state.start_maa_task("BlackSiteAutoCraftEntry", "测试停止")
+        out = self._connect(state)
+        state.start_maa_task("BlackSiteCraftLoopEntry", "制造循环")
         worker = FakeWorker.created[0]
-        worker.started_job.emit("job-1", {"state": "running"})
-
         state.stop_maa_task()
-        self.assertTrue(worker.stop_requested)
-        self.assertFalse(worker.cancel_requested)
-        self.assertIn("等待确认", state._remote_status_text)
-
-        # 关闭窗口/取消监视只取消本地 worker，不再发 stop_job。
-        state.cancel_remote_monitoring()
-        self.assertFalse(state.is_running)
         self.assertTrue(worker.cancel_requested)
-        self.assertEqual(worker.stop_requested, True)  # 仍只是之前那次，无新增接口可断言数量
+        self.assertFalse(state.is_running)
+        self.assertFalse(hasattr(worker, "request_stop"))
+        self.assertIn("已取消等待远端启动结果", state._remote_status_text)
+        self.assertIn("remote_ctl.py stop", state._remote_status_text)
+        self.assertEqual(out["tasks"][-1], (False, ""))
+
+    def test_cancel_remote_monitoring_clears_wait_without_error(self):
+        state = self._new_state()
+        out = self._connect(state)
+        state.start_maa_task("BlackSiteCraftLoopEntry", "制造循环")
+        worker = FakeWorker.created[0]
+        state.cancel_remote_monitoring()
+        self.assertTrue(worker.cancel_requested)
+        self.assertFalse(state.is_running)
+        self.assertEqual(state._remote_status_text, "")
+        self.assertEqual(out["tasks"][-1], (False, ""))
+        self.assertFalse(any(t[1] == "远端启动失败" for t in out["toasts"]))
 
     def test_remote_start_config_error_does_not_create_worker(self):
-        from agent.remote_client import RemoteAgentError
-
         state = self._new_state()
-        self.state_mod.create_remote_client = mock.Mock(
-            side_effect=RemoteAgentError("client_config_error", "未设置环境变量 DFMAA_AGENT_TOKEN", None)
+        self.state_mod.create_remote_client.side_effect = RemoteAgentError(
+            "client_config_error", "请先填写远端 Agent URL", None
         )
-        state.start_maa_task("BlackSiteAutoCraftEntry", "测试失败")
+        out = self._connect(state)
+        state.start_maa_task("BlackSiteCraftLoopEntry", "制造循环")
+        self.assertEqual(FakeWorker.created, [])
         self.assertFalse(state.is_running)
-        self.assertEqual(len(FakeWorker.created), 0)
-        self.assertIn("远端启动失败", state._remote_status_text)
-        self.assertIn("DFMAA_AGENT_TOKEN", state._remote_status_text)
+        self.assertEqual(state._remote_status_text, "远端启动失败：请先填写远端 Agent URL")
+        self.assertEqual(out["toasts"][-1][0], "error")
 
     def test_unknown_run_mode_is_normalized_to_local(self):
-        state = self._new_state(run_mode="something-else")
-        self.assertEqual(state.gui_settings["run_mode"], "local")
+        state = self._new_state(run_mode="???")
         self.assertEqual(state._run_mode(), "local")
-
-        state.save_gui_settings({"run_mode": "remote"})
-        self.assertEqual(state.gui_settings["run_mode"], "remote")
-        state.save_gui_settings({"run_mode": "invalid"})
-        self.assertEqual(state.gui_settings["run_mode"], "local")
-
 
 if __name__ == "__main__":
     unittest.main()

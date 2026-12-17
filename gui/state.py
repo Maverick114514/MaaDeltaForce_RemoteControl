@@ -533,7 +533,6 @@ class AppState(QObject):
     log_entry_received = Signal(object)  # LogEntry
     task_state_changed = Signal(bool, str)  # running, task_label
     remote_status_changed = Signal(str)
-    remote_connection_changed = Signal(bool, str)  # connected, message
     benches_updated = Signal()
     profit_plan_updated = Signal(dict)
     excludes_updated = Signal(dict)
@@ -562,11 +561,8 @@ class AppState(QObject):
         self._runner_proc: QProcess | None = None
         self._remote_worker: RemoteTaskWorker | None = None
         self._remote_client: Any = None
-        self._remote_unknown: bool = False
         self._remote_job_id: str = ""
         self._remote_status_text: str = ""
-        self._remote_connection_text: str = ""
-        self._remote_log_notice: str = ""
         self._current_task_label: str = ""
         self._stdout_buf: bytes = b""
         self._last_capture_mtime: float = 0.0
@@ -887,15 +883,14 @@ class AppState(QObject):
             self._runner_proc is not None
             and self._runner_proc.state() != QProcess.ProcessState.NotRunning
         )
-        return local_running or self._remote_worker is not None or self._remote_unknown
+        return local_running or self._remote_worker is not None
 
     def _compose_remote_status(self) -> str:
-        parts = [p for p in (self._remote_status_text, self._remote_log_notice) if p]
-        return "；".join(parts)
+        return self._remote_status_text
 
     def _set_remote_status(self, text: str) -> None:
         self._remote_status_text = text
-        self.remote_status_changed.emit(self._compose_remote_status())
+        self.remote_status_changed.emit(text)
 
     def start_maa_task(self, task_name: str, task_label: str, *, dry_run: bool = False) -> None:
         if self.is_running:
@@ -982,36 +977,23 @@ class AppState(QObject):
                 dry_run=dry_run,
             )
         except Exception as exc:
-            message = str(exc).strip() or exc.__class__.__name__
-            text = f"远端启动失败：{message}"
-            self._remote_log_notice = ""
+            message = str(getattr(exc, "message", "") or str(exc)).strip() or exc.__class__.__name__
+            text = format_remote_status("failed", message)
             self._set_remote_status(text)
             self.log_received.emit(f"[GUI] ❌ {text}")
             self.toast_requested.emit("error", "远端启动失败", message)
             return
 
         worker = RemoteTaskWorker(client, payload, parent=self)
-        worker.started_job.connect(self._on_remote_started_job)
-        worker.status_received.connect(self._on_remote_status_received)
-        worker.logs_received.connect(self._on_remote_logs_received)
-        worker.log_notice.connect(self._on_remote_log_notice)
-        worker.job_finished.connect(self._on_remote_job_finished)
-        worker.failed.connect(self._on_remote_failed)
-        worker.connection_lost.connect(self._on_remote_connection_lost)
-        worker.connection_restored.connect(self._on_remote_connection_restored)
+        worker.start_succeeded.connect(self._on_remote_start_succeeded)
+        worker.start_failed.connect(self._on_remote_start_failed)
 
         self._remote_worker = worker
         self._remote_client = client
-        self._remote_unknown = False
         self._remote_job_id = ""
-        self._remote_log_notice = ""
-        self._remote_connection_text = ""
         self._current_task_label = task_label
         self._cloud_sleeping_until = ""
-
-        self.remote_connection_changed.emit(True, "")
-        self._remote_status_text = format_remote_status("connecting")
-        self.remote_status_changed.emit(self._remote_status_text)
+        self._set_remote_status(format_remote_status("connecting"))
         if self.is_release_mode:
             self.log_received.emit(f"═══ 启动远端任务 [{task_label}] ═══")
         else:
@@ -1019,135 +1001,43 @@ class AppState(QObject):
         self.task_state_changed.emit(True, "远端：" + task_label)
         worker.start()
 
-    def _on_remote_started_job(self, job_id: str, _status: Any) -> None:
-        self._remote_job_id = str(job_id)
-        self._set_remote_status(format_remote_status("running"))
-        self.log_received.emit(f"[GUI] 远端任务已启动：{self._remote_job_id}")
-
-    def _on_remote_status_received(self, status: Any) -> None:
-        if not isinstance(status, dict):
-            return
-        state = status.get("state")
-        if state is None:
-            job = status.get("job")
-            if isinstance(job, dict):
-                state = job.get("state")
-        if state in ("running", "stopping"):
-            self._set_remote_status(format_remote_status(str(state)))
-
-    @staticmethod
-    def _remote_error_summary(status: Any) -> str:
-        if isinstance(status, dict):
-            job = status.get("job")
-            if isinstance(job, dict):
-                error = job.get("error")
-                if isinstance(error, str) and error.strip():
-                    return error.strip()
-                exit_code = job.get("exit_code")
-                if exit_code is not None:
-                    return f"退出码 {exit_code}"
-            error = status.get("error")
-            if isinstance(error, str) and error.strip():
-                return error.strip()
-        return "未知错误"
-
     def _clear_remote_refs(self) -> None:
         self._remote_worker = None
         self._remote_client = None
-        self._remote_job_id = ""
 
-    def _on_remote_logs_received(self, lines: Any) -> None:
-        if isinstance(lines, str):
-            lines = [lines]
-        if not isinstance(lines, (list, tuple)):
-            return
-        for line in lines:
-            text = str(line)
-            if not text:
-                continue
-            # 远端日志只进入文本显示入口；不调用会写本地 BENCH_STATE_PATH 的 _parse_log_line。
-            self.log_received.emit(text)
-
-    def _on_remote_log_notice(self, message: str) -> None:
-        text = str(message or "").strip()
-        if not text:
-            return
-        self._remote_log_notice = text
-        self.log_received.emit(f"[GUI] ⚠️ {text}")
-        self.remote_status_changed.emit(self._compose_remote_status())
-
-    def _on_remote_job_finished(self, state: str, status: Any) -> None:
+    def _on_remote_start_succeeded(self, job_id: str, _status: Any) -> None:
         label = self._current_task_label
-        state_key = str(state or "").strip().lower()
-        if state_key == "stopped":
-            text = format_remote_status("stopped")
-        elif state_key == "succeeded":
-            text = format_remote_status("succeeded")
-        elif state_key == "failed":
-            text = format_remote_status(
-                "failed",
-                self._remote_error_summary(status),
-                may_be_running=False,
-            )
-        else:
-            text = format_remote_status(state_key, may_be_running=False)
-
-        self._remote_log_notice = ""
-        self._remote_connection_text = ""
-        self._remote_unknown = False
         self._clear_remote_refs()
+        self._remote_job_id = ""
         self._current_task_label = ""
         self._cloud_sleeping_until = ""
-        self.remote_connection_changed.emit(True, "")
-        self._set_remote_status(text)
-        self.log_received.emit(f"═══ 远端任务结束 [{label}] ({state_key}) ═══")
+        text = format_remote_status("started")
+        self._remote_status_text = text
+        self.remote_status_changed.emit(text)
+        self.log_received.emit(f"[GUI] ✅ {text}（job_id={job_id}）")
         self.task_state_changed.emit(False, "")
-        if state_key == "succeeded":
-            self.toast_requested.emit("success", "远端任务已完成", f"{label} 已完成")
-        elif state_key == "stopped":
-            self.toast_requested.emit("info", "远端任务已停止", f"{label} 已在远端停止")
-        elif state_key == "failed":
-            self.toast_requested.emit("warning", "远端任务失败", f"{label}：{text}")
+        self.toast_requested.emit(
+            "success", "远端启动成功", f"{label or '任务'} 已在远端开始运行"
+        )
 
-    def _on_remote_failed(self, message: str, may_be_running: bool) -> None:
+    def _on_remote_start_failed(self, message: str) -> None:
+        label = self._current_task_label
         msg = str(message or "").strip() or "未知错误"
         self._clear_remote_refs()
-        self._remote_log_notice = ""
-        if may_be_running:
-            self._remote_unknown = True
-            text = f"远端任务状态未知：{msg}，任务可能仍在运行"
-            self._remote_status_text = text
-            self.remote_status_changed.emit(text)
-            self.log_received.emit(f"[GUI] ❌ {text}")
-            self.toast_requested.emit("warning", "远端任务状态未知", text)
-            return
-        self._remote_unknown = False
+        self._remote_job_id = ""
         self._current_task_label = ""
         self._cloud_sleeping_until = ""
-        text = f"远端启动失败：{msg}"
+        text = format_remote_status("failed", msg)
         self._remote_status_text = text
-        self.remote_connection_changed.emit(True, "")
         self.remote_status_changed.emit(text)
         self.log_received.emit(f"[GUI] ❌ {text}")
         self.task_state_changed.emit(False, "")
-        self.toast_requested.emit("error", "远端启动失败", msg)
-
-    def _on_remote_connection_lost(self, message: str) -> None:
-        text = str(message or "远端失联，任务可能仍在运行")
-        self._remote_connection_text = text
-        self.remote_connection_changed.emit(False, text)
-        self.log_received.emit(f"[GUI] ⚠️ {text}")
-        self.toast_requested.emit("warning", "远端失联", text)
-
-    def _on_remote_connection_restored(self) -> None:
-        self._remote_connection_text = ""
-        self.remote_connection_changed.emit(True, "已重新连接远端")
-        self.log_received.emit("[GUI] 已重新连接远端，继续接收任务回执")
+        self.toast_requested.emit("error", f"远端启动失败：{label or '任务'}", msg)
 
     def cancel_remote_monitoring(self) -> None:
-        """关闭 GUI 时取消本地轮询并等待 worker 结束；绝不向远端发送 stop_job。"""
+        """关闭 GUI/取消等待时只结束本地启动确认线程，绝不向远端发送 stop_job。"""
         worker = self._remote_worker
-        had_remote = worker is not None or self._remote_unknown or bool(self._remote_job_id)
+        had_remote = worker is not None
         if worker is not None:
             try:
                 worker.cancel_monitoring()
@@ -1162,31 +1052,27 @@ class AppState(QObject):
             except Exception:
                 pass
         self._clear_remote_refs()
-        self._remote_unknown = False
-        self._remote_log_notice = ""
-        self._remote_connection_text = ""
+        self._remote_job_id = ""
         if had_remote and self._runner_proc is None:
             self._remote_status_text = ""
             self._current_task_label = ""
             self._cloud_sleeping_until = ""
-            self.remote_connection_changed.emit(True, "")
             self.remote_status_changed.emit("")
             self.task_state_changed.emit(False, "")
 
     def stop_maa_task(self) -> None:
         if self._remote_worker is not None:
-            self.log_received.emit("[GUI] 正在请求远端停止任务（等待远端确认）...")
-            self._remote_worker.request_stop()
-            self._set_remote_status(format_remote_status("stopping"))
-            return
-        if self._remote_unknown:
-            self.log_received.emit("[GUI] ⚠️ 远端任务状态未知，无法从本机确认停止；请关闭 GUI 后在远端确认任务状态")
+            self.cancel_remote_monitoring()
+            text = "已取消等待远端启动结果；远端任务可能仍在运行，如需停止请使用 remote_ctl.py stop"
+            self._set_remote_status(text)
+            self.log_received.emit(f"[GUI] ⚠️ {text}")
             return
         if not self.is_running or self._runner_proc is None:
             return
         self.log_received.emit("[GUI] 正在停止当前任务...")
         self._runner_proc.terminate()
         QTimer.singleShot(2500, self._force_kill_if_still_running)
+
     def _force_kill_if_still_running(self) -> None:
         if self._runner_proc is not None and self._runner_proc.state() != QProcess.ProcessState.NotRunning:
             self._runner_proc.kill()

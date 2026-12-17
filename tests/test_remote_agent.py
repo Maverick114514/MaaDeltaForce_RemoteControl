@@ -25,6 +25,7 @@ from agent.remote_agent import (
 )
 from agent.remote_protocol import (
     MAX_BODY_BYTES,
+    REMOTE_STARTED_MARKER,
     RemoteProtocolError,
     build_start_payload,
 )
@@ -726,6 +727,40 @@ class EntrypointTests(unittest.TestCase):
                 )
             self.assertEqual(code, 1)
 
+
+class StartConfirmationTests(unittest.TestCase):
+    def test_runner_marker_sets_started_for_running_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = FakeProc(
+                [f"{REMOTE_STARTED_MARKER} task=BlackSiteCraftLoopEntry"],
+                auto_exit=False,
+            )
+            h = ManagerHarness(tmp, [proc])
+            result = h.manager.start("req-started", payload())
+            self.assertEqual(result["job_id"], h.manager.status()["job"]["job_id"])
+            self.assertTrue(wait_for(lambda: h.manager.status()["started"]))
+            status = h.manager.status()
+            self.assertEqual(status["state"], "running")
+            self.assertTrue(status["started"])
+            self.assertTrue(status["job"]["started"])
+            # 确认前重复使用同一 request_id 仍返回同一 job，不启动第二个 runner。
+            again = h.manager.start("req-started", payload())
+            self.assertEqual(again["job_id"], result["job_id"])
+            self.assertEqual(len(h.recorder.calls), 1)
+            h.manager.stop()
+            self.assertTrue(wait_for(lambda: not h.manager.status()["busy"]))
+
+    def test_failure_before_marker_keeps_started_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = FakeProc(["booting"], exit_code=3)
+            h = ManagerHarness(tmp, [proc])
+            h.manager.start("req-failed", payload())
+            self.assertTrue(wait_for(lambda: not h.manager.status()["busy"]))
+            status = h.manager.status()
+            self.assertEqual(status["state"], "failed")
+            self.assertFalse(status["started"])
+            self.assertFalse(status["job"]["started"])
+            self.assertIn("3", status["job"]["error"])
 
 if __name__ == "__main__":
     unittest.main()
