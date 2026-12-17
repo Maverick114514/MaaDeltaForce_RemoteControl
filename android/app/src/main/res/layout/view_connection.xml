@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:paddingTop="8dp"
+    android:paddingBottom="18dp"
+    android:scrollbars="none">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <LinearLayout style="@style/Card">
+
+            <TextView
+                style="@style/Label.Section"
+                android:text="连接配置" />
+
+            <TextView
+                style="@style/Label.Muted"
+                android:layout_marginTop="6dp"
+                android:text="手机与远端 Agent 需网络互通。公网地址必须使用 https，自签名证书请导入 CA PEM；令牌只保存在本机，不写入日志。" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="远端 Agent URL" />
+
+            <EditText
+                android:id="@+id/edit_url"
+                style="@style/Input"
+                android:hint="https://你的地址:8765"
+                android:importantForAutofill="no"
+                android:inputType="textUri"
+                android:singleLine="true" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="认证令牌 DFMAA_AGENT_TOKEN（至少 24 个字符）" />
+
+            <EditText
+                android:id="@+id/edit_token"
+                style="@style/Input"
+                android:fontFamily="monospace"
+                android:hint="DFMAA_AGENT_TOKEN"
+                android:importantForAutofill="no"
+                android:inputType="textPassword"
+                android:singleLine="true" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_generate_token"
+                    style="@style/Btn.Secondary"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="随机生成令牌" />
+
+                <Space
+                    android:layout_width="8dp"
+                    android:layout_height="1dp" />
+
+                <Button
+                    android:id="@+id/btn_toggle_token"
+                    style="@style/Btn.Secondary"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="显示令牌" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tv_token_state"
+                style="@style/Label.Muted"
+                android:layout_marginTop="8dp"
+                android:text="尚未保存令牌。" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="CA 证书（可选，PEM 格式）" />
+
+            <EditText
+                android:id="@+id/edit_ca"
+                style="@style/Input"
+                android:hint="留空则使用系统信任的证书"
+                android:importantForAutofill="no"
+                android:inputType="text"
+                android:singleLine="true" />
+
+            <Button
+                android:id="@+id/btn_pick_ca"
+                style="@style/Btn.Secondary"
+                android:layout_marginTop="8dp"
+                android:text="选择 CA PEM 文件" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_save_connection"
+                    style="@style/Btn.Primary"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="保存连接" />
+
+                <Space
+                    android:layout_width="8dp"
+                    android:layout_height="1dp" />
+
+                <Button
+                    android:id="@+id/btn_test_connection"
+                    style="@style/Btn.Secondary"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="测试连接" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tv_conn_result"
+                style="@style/Label.Body"
+                android:layout_marginTop="10dp"
+                android:text="保存连接后可先测试连通性，再启动任务。" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

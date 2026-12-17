@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="16dp"
+        android:paddingTop="12dp"
+        android:paddingRight="16dp"
+        android:paddingBottom="8dp">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="DFMAA 远端控制"
+                android:textColor="@color/text"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Android 控制端 · 直连远端 Agent"
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/top_status"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_pill"
+            android:paddingLeft="12dp"
+            android:paddingTop="5dp"
+            android:paddingRight="12dp"
+            android:paddingBottom="5dp"
+            android:text="未配置"
+            android:textColor="@color/muted"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingLeft="12dp"
+        android:paddingRight="12dp"
+        android:paddingBottom="4dp">
+
+        <Button
+            android:id="@+id/tab_control"
+            style="@style/Btn.Tab"
+            android:text="控制" />
+
+        <Button
+            android:id="@+id/tab_connection"
+            style="@style/Btn.Tab"
+            android:layout_marginLeft="4dp"
+            android:text="连接" />
+
+        <Button
+            android:id="@+id/tab_task"
+            style="@style/Btn.Tab"
+            android:layout_marginLeft="4dp"
+            android:text="任务" />
+
+        <Button
+            android:id="@+id/tab_logs"
+            style="@style/Btn.Tab"
+            android:layout_marginLeft="4dp"
+            android:text="日志" />
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/content"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:paddingLeft="14dp"
+        android:paddingRight="14dp">
+
+        <include
+            android:id="@+id/panel_control"
+            layout="@layout/view_control" />
+
+        <include
+            android:id="@+id/panel_connection"
+            layout="@layout/view_connection" />
+
+        <include
+            android:id="@+id/panel_task"
+            layout="@layout/view_task" />
+
+        <include
+            android:id="@+id/panel_logs"
+            layout="@layout/view_logs" />
+    </FrameLayout>
+
+</LinearLayout>
