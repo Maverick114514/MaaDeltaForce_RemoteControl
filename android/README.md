@@ -145,7 +145,7 @@ keytool -genkeypair -keystore keystore/dfmaa-release.jks -storetype PKCS12 \
 ## 网络与测试提示
 
 - 模拟器访问宿主机上的 Agent 时，可用 `adb reverse tcp:8765 tcp:8765` 把手机的 `127.0.0.1:8765` 转发到宿主机回环端口，再在 App 中填写 `http://127.0.0.1:8765`（回环 HTTP 允许）。
-- Agent 默认在状态目录 `identity/` 自动生成自签证书并在启动日志打印 SHA-256 指纹，App 可直接使用“读取并核对”固定指纹；也可自定义 Agent TLS 证书并把 CA PEM 导入 App。不要使用关闭证书校验的方式。
+- Agent 监听非回环地址时默认在状态目录 `identity/` 自动生成自签证书并在启动日志打印 SHA-256 指纹，App 可直接使用“读取并核对”固定指纹；也可自定义 Agent TLS 证书并把 CA PEM 导入 App。回环监听保留 HTTP（可配合 `adb reverse` 调试）。不要使用关闭证书校验的方式。
 - 本仓库的 Android CI 未包含在 `tools/ci_verify.py` 中；本地验证命令为 `gradle lintDebug assembleDebug`，发布前可再运行 `gradle lintRelease assembleRelease`。
 
 ## 不在本 App 范围内

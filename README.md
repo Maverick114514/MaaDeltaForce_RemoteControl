@@ -209,14 +209,14 @@ export DFMAA_AGENT_TOKEN='请替换为至少24字符的随机令牌'
 - 监听设置位于远端 `user_config.yaml`：
 
 ```yaml
-remote_agent_host: "127.0.0.1"   # 默认只监听回环地址
+remote_agent_host: "127.0.0.1"   # 回环：证书留空时使用 HTTP（配合 SSH 隧道）；监听非回环地址时自动生成自签 HTTPS
 remote_agent_port: 8765
-remote_agent_tls_cert: ""        # 留空：首次启动自动生成自签证书并启用 HTTPS
+remote_agent_tls_cert: ""        # 留空：非回环监听首次启动自动生成自签证书；回环监听保持 HTTP
 remote_agent_tls_key: ""         # 自定义证书：证书与私钥必须同时填写
 ```
 
-- 默认无需手动准备证书：证书/私钥留空时，Agent 会在状态目录的 `identity/` 下首次生成 RSA-2048 自签证书 `agent.crt` / `agent.key`，以后复用同一张证书。启动日志会打印 `TLS 证书指纹（SHA-256）：...`，客户端首次连接时核对并固定这个指纹即可（类似 SSH 的首次信任）。想使用自定义证书时同时填写 `remote_agent_tls_cert` 与 `remote_agent_tls_key`，只需填一个会拒绝启动。
-- 证书和私钥只存在远端本机；请备份状态目录中的 `identity/`，删除后重新生成会改变指纹，所有客户端都需要重新核对。**没有加密隧道时不要把 Agent 端口直接暴露到公网**；也可以保持回环监听，用 SSH 隧道或 Tailscale 等提供加密入口：
+- 证书/私钥留空时：回环监听（`127.0.0.1` / `localhost`）保留 HTTP，兼容原有 SSH 隧道用法；监听非回环地址（例如 `0.0.0.0`、局域网 IP、Tailscale IP）时，Agent 会在状态目录的 `identity/` 下首次生成 RSA-2048 自签证书 `agent.crt` / `agent.key`，以后复用同一张证书，并在启动日志打印 `TLS 证书指纹（SHA-256）：...`，客户端首次连接时核对并固定这个指纹即可（类似 SSH 的首次信任）。回环监听若也想使用 TLS，或想使用自定义证书，同时填写 `remote_agent_tls_cert` 与 `remote_agent_tls_key`，只需填一个会拒绝启动。
+- 证书和私钥只存在远端本机；请备份状态目录中的 `identity/`，删除后重新生成会改变指纹，所有客户端都需要重新核对。**没有加密隧道时不要把 Agent 端口直接暴露到公网**；非回环监听必须使用 HTTPS。可以保持回环监听，用 SSH 隧道或 Tailscale 等提供加密入口：
 
 ```bash
 # SSH 本地端口转发：在本机执行，之后本地访问 http://127.0.0.1:8765
@@ -316,7 +316,7 @@ $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 - 远端模式不使用本机的 `controller`、`cdp_port` 与屏幕预览，也不读取或回传远端收益/工作台文件；仪表盘不显示本机截图预览，并禁用本机云游戏外壳、退出云游戏与刷新本机截图按钮。切回“本地 / 云游戏”后恢复原有本机流程。
 ### 5. 安全与边界
 
-- 不要在没有加密隧道的情况下把 `remote_agent_port` 暴露到公网；Agent 默认启用自动生成自签证书的 HTTPS。客户端拒绝非回环明文 HTTP。
+- 不要在没有加密隧道的情况下把 `remote_agent_port` 暴露到公网；非回环监听必须启用 HTTPS（自动生成自签证书或自定义证书），回环监听可保留 HTTP 供 SSH 隧道使用。客户端拒绝非回环明文 HTTP。
 - 推荐客户端固定 Agent 证书指纹（首次使用需人工与 Agent 启动日志核对；只信任该指纹，不依赖 CA/域名）；`--ca-file` 与 `--fingerprint` 二选一。证书指纹读取（`fingerprint` 子命令 / GUI「读取指纹」/ Android「读取并核对」）只做 TLS 握手，不发送令牌或任何请求体。私钥只留在远端状态目录，不要对外分享。
 - Agent 只允许启动白名单任务入口，不接受任意命令、可执行路径、脚本、控制器类型或额外 runner 参数。
 - 运行中同一时间只接受一个任务；不同的 `request_id` 在忙碌时返回冲突，不启动第二个 runner。
