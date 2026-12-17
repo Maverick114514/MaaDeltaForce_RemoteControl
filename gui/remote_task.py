@@ -9,12 +9,13 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from agent.remote_auth import CredentialStore, MIN_TOKEN_LEN
 from agent.remote_client import RemoteAgentClient, RemoteAgentError
 from agent.remote_protocol import RemoteProtocolError
 from agent.remote_tls import normalize_fingerprint
 
 _KNOWN_STATES = frozenset({"running", "stopping", "succeeded", "failed", "stopped"})
-_MIN_TOKEN_LEN = 24
+_MIN_TOKEN_LEN = MIN_TOKEN_LEN
 
 
 def format_remote_status(state: str, detail: str = "") -> str:
@@ -61,16 +62,22 @@ def create_remote_client(
     env_map: Mapping[str, str] = os.environ if env is None else env
     raw_token = env_map.get("DFMAA_AGENT_TOKEN")
     token = raw_token.strip() if isinstance(raw_token, str) else ""
+    if token and len(token) < _MIN_TOKEN_LEN:
+        raise RemoteAgentError(
+            "client_config_error",
+            f"环境变量 DFMAA_AGENT_TOKEN 长度至少需要 {_MIN_TOKEN_LEN} 个字符；"
+            "也可以删除该变量并使用已配对保存的本机凭据",
+            None,
+        )
+    if not token:
+        try:
+            token = CredentialStore().get(url) or ""
+        except Exception:
+            token = ""
     if not token:
         raise RemoteAgentError(
             "client_config_error",
-            "未设置环境变量 DFMAA_AGENT_TOKEN，请在启动 GUI 的终端中设置远端令牌",
-            None,
-        )
-    if len(token) < _MIN_TOKEN_LEN:
-        raise RemoteAgentError(
-            "client_config_error",
-            f"环境变量 DFMAA_AGENT_TOKEN 长度至少需要 {_MIN_TOKEN_LEN} 个字符",
+            "尚未配对或本机没有保存的凭据：请在远端 Agent 连接设置中点击「首次配对」完成一次配对",
             None,
         )
 

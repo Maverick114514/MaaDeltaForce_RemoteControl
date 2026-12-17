@@ -91,7 +91,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
         )
         self.assertFalse(result.ok)
         self.assertIn("认证失败", result.message)
-        self.assertIn("DFMAA_AGENT_TOKEN", result.message)
+        self.assertIn("首次配对", result.message)
         self.assertNotIn(TOKEN, result.message)
         self.assertEqual(result.error_code, "unauthorized")
 

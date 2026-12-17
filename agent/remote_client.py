@@ -5,6 +5,8 @@ import hmac
 import http.client
 import json
 import math
+import re
+import secrets
 import socket
 import ssl
 import urllib.error
@@ -252,6 +254,7 @@ class RemoteAgentClient:
         payload: Mapping[str, Any],
         *,
         request_id: str | None = None,
+        authenticated: bool = True,
     ) -> dict[str, Any]:
         rid = request_id if request_id is not None else str(uuid.uuid4())
         envelope = {
@@ -261,14 +264,16 @@ class RemoteAgentClient:
             "payload": dict(payload),
         }
         data = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        }
+        if authenticated:
+            headers["Authorization"] = f"Bearer {self._token}"
         request = urllib.request.Request(
             self._endpoint,
             data=data,
-            headers={
-                "Content-Type": "application/json; charset=utf-8",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {self._token}",
-            },
+            headers=headers,
             method="POST",
         )
         try:
@@ -380,6 +385,13 @@ class RemoteAgentClient:
             )
         return result
 
+    def pair_request(self, *, device_name: str, pair_code: str) -> dict[str, Any]:
+        return self._post(
+            "pair_request",
+            {"device_name": str(device_name), "pair_code": str(pair_code)},
+            authenticated=False,
+        )
+
     def ping(self) -> dict[str, Any]:
         return self._post("ping", {})
 
@@ -403,6 +415,50 @@ class RemoteAgentClient:
 
     def stop_job(self) -> dict[str, Any]:
         return self._post("stop_job", {})
+
+
+def normalize_pair_code(value: str) -> str:
+    text = "".join(ch for ch in str(value or "").upper() if ch.isalnum())
+    if len(text) != 8:
+        raise ValueError("配对码格式应为 XXXX-XXXX")
+    return f"{text[:4]}-{text[4:]}"
+
+
+def generate_pair_code() -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return f"{''.join(secrets.choice(alphabet) for _ in range(4))}-{''.join(secrets.choice(alphabet) for _ in range(4))}"
+
+
+def request_agent_pairing(
+    base_url: str,
+    *,
+    device_name: str,
+    pair_code: str,
+    ca_file: str | None = None,
+    fingerprint: str | None = None,
+    timeout: float = 10.0,
+    ssl_context: ssl.SSLContext | None = None,
+) -> dict[str, Any]:
+    """发起自动配对；此时还没有令牌，配对请求本身不需要 Authorization。"""
+    name = " ".join(str(device_name or "").split())[:64] or "未命名设备"
+    code = normalize_pair_code(pair_code)
+    # 仅用于满足客户端构造校验；该请求不携带真实凭据，服务端对配对请求不校验 Authorization。
+    placeholder = "pairing-only-not-a-credential"
+    probe = RemoteAgentClient(
+        base_url,
+        placeholder,
+        ca_file=ca_file,
+        fingerprint=fingerprint,
+        timeout=timeout,
+        ssl_context=ssl_context,
+    )
+    result = probe.pair_request(device_name=name, pair_code=code)
+    token = result.get("token")
+    if not isinstance(token, str) or len(token) < 24:
+        raise RemoteAgentError("protocol_error", "配对响应缺少有效令牌", 200)
+    if not isinstance(result.get("device_name"), str):
+        raise RemoteAgentError("protocol_error", "配对响应缺少设备名称", 200)
+    return result
 
 
 def _is_int(value: Any) -> bool:

@@ -325,7 +325,9 @@ final class AgentApi {
             JSONObject payload,
             String requestId) throws ApiException {
         String normalized = normalizeBaseUrl(baseUrl);
-        validateToken(token);
+        if (token != null) {
+            validateToken(token);
+        }
         String pin = fingerprint == null ? "" : fingerprint.trim();
         if (!pin.isEmpty()) {
             pin = normalizeFingerprint(pin);
@@ -367,7 +369,9 @@ final class AgentApi {
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("Authorization", "Bearer " + token);
+            if (token != null) {
+                connection.setRequestProperty("Authorization", "Bearer " + token);
+            }
             if (connection instanceof HttpsURLConnection) {
                 HttpsURLConnection https = (HttpsURLConnection) connection;
                 if (!pin.isEmpty()) {
@@ -491,6 +495,46 @@ final class AgentApi {
 
     static JSONObject ping(String baseUrl, String token, File caFile, String fingerprint) throws ApiException {
         return request(baseUrl, token, caFile, fingerprint, "ping", new JSONObject(), null);
+    }
+
+    /**
+     * 首次配对：不携带令牌，请求远端 Agent 用户在控制台确认同一配对码。
+     * 成功后返回包含客户端令牌的 result，由调用方用 Keystore 加密保存。
+     */
+    static JSONObject pairRequest(
+            String baseUrl, File caFile, String fingerprint, String deviceName, String pairCode)
+            throws ApiException {
+        String normalizedCode = pairCode == null ? "" : pairCode.trim().toUpperCase(Locale.ROOT);
+        if (!normalizedCode.matches("^[A-Z0-9]{4}-[A-Z0-9]{4}$")) {
+            throw new ApiException("invalid_request", "配对码格式应为 XXXX-XXXX", 0, false);
+        }
+        String normalizedName = deviceName == null ? "" : deviceName.trim();
+        if (normalizedName.isEmpty()) {
+            normalizedName = "Android";
+        }
+        if (normalizedName.length() > 64) {
+            normalizedName = normalizedName.substring(0, 64);
+        }
+        JSONObject payload = new JSONObject();
+        try {
+            payload.put("device_name", normalizedName);
+            payload.put("pair_code", normalizedCode);
+        } catch (JSONException e) {
+            throw new ApiException("invalid_request", "无法构造配对请求", 0, false);
+        }
+        JSONObject result = request(
+                baseUrl, null, caFile, fingerprint, "pair_request", payload, null);
+        String token = result.optString("token", "");
+        String name = result.optString("device_name", "");
+        try {
+            validateToken(token);
+        } catch (ApiException e) {
+            throw new ApiException("protocol_error", "配对响应缺少有效令牌", 0, true);
+        }
+        if (name.isEmpty()) {
+            throw new ApiException("protocol_error", "配对响应缺少设备名称", 0, true);
+        }
+        return result;
     }
 
     static JSONObject startJob(
