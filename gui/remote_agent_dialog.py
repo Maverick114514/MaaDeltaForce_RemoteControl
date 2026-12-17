@@ -308,6 +308,10 @@ class RemoteAgentDialog(MessageBoxBase):
         width = 860 if win is None else max(760, min(860, win.width() - 80))
         height = 760 if win is None else max(600, min(760, win.height() - 80))
         self.widget.setFixedSize(width, height)
+        # MessageBoxBase 默认给整个弹窗 widget 挂 QGraphicsDropShadowEffect(blur=60)；
+        # 弹窗内含大滚动区时，滚动每一帧都会触发整窗阴影重绘，导致明显掉帧。
+        # 这里移除整窗阴影（弹窗仍有半透明遮罩与独立背景），滚动只重绘可见区域。
+        self.widget.setGraphicsEffect(None)
 
     def _row(self, title: str, desc: str, control: QWidget, parent: QWidget) -> SettingsRowCard:
         row = SettingsRowCard(title, desc, parent)

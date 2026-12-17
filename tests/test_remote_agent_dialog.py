@@ -95,6 +95,12 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.dialogs.append(dialog)
         return dialog
 
+    def test_large_scrolling_dialog_disables_expensive_window_shadow_effect(self):
+        dialog = self._dialog()
+        # MessageBoxBase 默认挂整窗 QGraphicsDropShadowEffect；大滚动弹窗里它会让
+        # 每次滚动都重绘整窗阴影，必须保持禁用。
+        self.assertIsNone(dialog.widget.graphicsEffect())
+
     def test_dialog_populates_all_configurable_fields(self):
         dialog = self._dialog()
         self.assertEqual(dialog.edit_url.text(), "https://agent.example:8765")
