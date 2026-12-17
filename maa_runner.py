@@ -10,9 +10,10 @@ import subprocess
 import sys
 import time
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image
@@ -27,6 +28,15 @@ from maa.tasker import Tasker
 from maa.toolkit import Toolkit
 
 from agent.actions import BlackSiteCraftOrchestrator, BlackSiteFetchProfitsAction
+from agent.craft_service import load_user_config
+from agent.launcher_ocr import MaaTextLocator
+from agent.local_game import (
+    LocalGameConfig,
+    LocalGameError,
+    LocalGameSession,
+    LocalWaitOutcome,
+    handle_local_wait,
+)
 from cdp_controller import CdpCloudController
 
 
@@ -41,6 +51,60 @@ AUTO_LAUNCH_TASKS = {
     "BlackSiteProfitCraftEntry",
     "BlackSiteProfitLoopEntry",
 }
+
+
+@dataclass(frozen=True)
+class LifecyclePlan:
+    mode: str
+    local_auto_launch: bool
+    runner_handles_lifecycle: bool
+    allow_wait_exit: bool
+
+
+def plan_lifecycle(
+    ctrl_mode: str,
+    *,
+    auto_launch_task: bool,
+    is_craft_task: bool,
+    is_loop: bool,
+    dry_run: bool,
+    test_image: bool,
+    no_auto_exit: bool,
+    no_auto_launch: bool,
+    launcher_path: str,
+) -> LifecyclePlan:
+    mode = "local" if ctrl_mode == "native" else "cloud"
+    local_auto_launch = (
+        mode == "local"
+        and auto_launch_task
+        and not dry_run
+        and not test_image
+        and not no_auto_launch
+    )
+    base_handles = is_craft_task and is_loop and not dry_run and not test_image
+    if mode == "local":
+        runner_handles = base_handles and local_auto_launch and bool(launcher_path.strip())
+    else:
+        runner_handles = base_handles
+    return LifecyclePlan(
+        mode=mode,
+        local_auto_launch=local_auto_launch,
+        runner_handles_lifecycle=runner_handles,
+        allow_wait_exit=runner_handles and not no_auto_exit,
+    )
+
+
+def install_stop_signal_handlers(on_stop: Callable[[], None]) -> None:
+    def _handler(_signum: int, _frame: Any) -> None:
+        on_stop()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _handler)
+            except Exception:
+                pass
 
 
 class StaticImageController(CustomController):
@@ -231,8 +295,10 @@ def _check_cloud_shell_black_border(controller: Any) -> None:
         pass
 
 
-def _connect_controller_with_checks(args: argparse.Namespace) -> Any:
-    ctrl_obj = create_controller(args)
+def _connect_controller_with_checks(
+    args: argparse.Namespace, *, native_hwnd: int | None = None
+) -> Any:
+    ctrl_obj = create_controller(args, native_hwnd=native_hwnd)
     if not ctrl_obj.post_connection().wait().succeeded:
         raise RuntimeError("控制器连接失败")
     ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
@@ -241,7 +307,7 @@ def _connect_controller_with_checks(args: argparse.Namespace) -> Any:
     return ctrl_obj
 
 
-def create_controller(args: argparse.Namespace):
+def create_controller(args: argparse.Namespace, *, native_hwnd: int | None = None):
     if args.test_image:
         ctrl = StaticImageController(Path(args.test_image).resolve())
         ctrl.set_screenshot_target_short_side(720)
@@ -295,7 +361,10 @@ def create_controller(args: argparse.Namespace):
             keyboard_method=MaaWin32InputMethodEnum.PostMessage,
         )
     else:
-        hwnd, cls, title = find_target_hwnd(r"^UnrealWindow$", r"三角洲行动")
+        if native_hwnd is not None:
+            hwnd, cls, title = int(native_hwnd), "UnrealWindow", "(由本地生命周期绑定)"
+        else:
+            hwnd, cls, title = find_target_hwnd(r"^UnrealWindow$", r"三角洲行动")
         print(f"[Runner][{args.env.upper()}] 已匹配本地游戏窗口: HWND={hwnd}, class={cls!r}, title={title!r}")
         ctrl = Win32Controller(
             hWnd=hwnd,
@@ -351,6 +420,33 @@ def main() -> int:
     parser.add_argument("--test-image", default="", help="使用本地静态截图离线验证 Pipeline 与 OCR")
     args = parser.parse_args()
 
+    try:
+        startup_user_config = load_user_config()
+    except Exception as exc:
+        print(f"[Runner] ❌ 读取 user_config.yaml 失败: {exc}")
+        return 1
+
+    ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
+    is_craft_task = args.task in (
+        "BlackSiteAutoCraftEntry",
+        "BlackSiteCraftLoopEntry",
+        "BlackSiteProfitCraftEntry",
+        "BlackSiteProfitLoopEntry",
+    )
+    use_profit = bool(args.profit or args.task in ("BlackSiteProfitCraftEntry", "BlackSiteProfitLoopEntry"))
+    is_loop = bool(args.loop or args.task in ("BlackSiteCraftLoopEntry", "BlackSiteProfitLoopEntry"))
+    plan = plan_lifecycle(
+        ctrl_mode,
+        auto_launch_task=args.task in AUTO_LAUNCH_TASKS,
+        is_craft_task=is_craft_task,
+        is_loop=is_loop,
+        dry_run=bool(args.dry_run),
+        test_image=bool(args.test_image),
+        no_auto_exit=bool(args.no_auto_exit),
+        no_auto_launch=bool(args.no_auto_launch),
+        launcher_path=str(startup_user_config.get("local_launcher_path") or ""),
+    )
+
     log_dir = PROJECT_ROOT / "debug" / args.env
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -388,23 +484,37 @@ def main() -> int:
 
     stop_requested = False
 
-    def _on_stop_signal(_signum: int, _frame: Any) -> None:
+    def _request_stop() -> None:
         nonlocal stop_requested
         stop_requested = True
 
-    for sig_name in ("SIGINT", "SIGTERM"):
-        sig_obj = getattr(signal, sig_name, None)
-        if sig_obj is not None:
-            try:
-                signal.signal(sig_obj, _on_stop_signal)
-            except Exception:
-                pass
+    install_stop_signal_handlers(_request_stop)
+
+    local_game: LocalGameSession | None = None
+    if plan.local_auto_launch:
+        try:
+            local_cfg = LocalGameConfig.from_user_config(startup_user_config)
+            local_game = LocalGameSession(
+                local_cfg,
+                text_locator=MaaTextLocator(RESOURCE_DIR),
+            )
+            local_game.ensure_running()
+        except LocalGameError as exc:
+            print(f"[Runner] ❌ 本地游戏启动失败: {exc}")
+            return 1
+
+    def _current_local_hwnd() -> int | None:
+        if local_game is None or local_game.current is None:
+            return None
+        return int(local_game.current.hwnd)
 
     def _connect_and_bind(tasker_obj: Tasker, *, max_attempts: int = 1) -> Any:
         last_exc: Exception | None = None
         for attempt in range(1, max(1, int(max_attempts)) + 1):
             try:
-                ctrl_obj = _connect_controller_with_checks(args)
+                ctrl_obj = _connect_controller_with_checks(
+                    args, native_hwnd=_current_local_hwnd()
+                )
                 if not tasker_obj.bind(resource, ctrl_obj):
                     raise RuntimeError("Tasker 绑定 Resource/Controller 失败")
                 return ctrl_obj
@@ -424,23 +534,6 @@ def main() -> int:
 
     tasker = Tasker()
     controller = _connect_and_bind(tasker)
-
-    ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
-    is_craft_task = args.task in (
-        "BlackSiteAutoCraftEntry",
-        "BlackSiteCraftLoopEntry",
-        "BlackSiteProfitCraftEntry",
-        "BlackSiteProfitLoopEntry",
-    )
-    use_profit = bool(args.profit or args.task in ("BlackSiteProfitCraftEntry", "BlackSiteProfitLoopEntry"))
-    is_loop = bool(args.loop or args.task in ("BlackSiteCraftLoopEntry", "BlackSiteProfitLoopEntry"))
-    runner_managed_cloud_loop = (
-        is_craft_task
-        and is_loop
-        and not args.dry_run
-        and not args.test_image
-        and ctrl_mode in ("cloud", "cdp")
-    )
 
     def _build_override(cycle_idx: int) -> dict[str, Any]:
         override: dict[str, Any] = {}
@@ -464,9 +557,10 @@ def main() -> int:
                 "profit_min_hourly": 0,
                 "keepalive_interval": int(args.keepalive),
                 "cycle_idx": int(cycle_idx),
-                "runner_handles_shell_sleep": runner_managed_cloud_loop,
+                "runner_handles_shell_sleep": plan.runner_handles_lifecycle,
+                "lifecycle_mode": plan.mode,
             }
-            if args.no_auto_exit or ctrl_mode == "native":
+            if not plan.allow_wait_exit:
                 cap_param["auto_exit_cloud_on_wait"] = False
             override[args.task] = {"custom_action_param": cap_param}
         return override
@@ -482,7 +576,7 @@ def main() -> int:
         job = tasker.post_task(args.task, pipeline_override)
         detail = job.wait().get()
 
-        req = orchestrator.last_sleep_request if runner_managed_cloud_loop else None
+        req = orchestrator.last_sleep_request if plan.runner_handles_lifecycle else None
         if not req:
             print(
                 f"[Runner][{args.env.upper()}] 任务结束: succeeded={job.succeeded}, "
@@ -492,6 +586,41 @@ def main() -> int:
 
         action = req.get("action")
         cycle_idx = int(req.get("cycle_idx", cycle_idx))
+
+        if action in ("exit_game_and_sleep", "exit_game_and_stop"):
+            if local_game is None:
+                print(f"[Runner] ❌ 收到本地生命周期请求 {action}，但没有可用的本地游戏会话")
+                return 1
+            if action == "exit_game_and_stop":
+                try:
+                    local_game.exit_game()
+                except Exception as exc:
+                    print(f"[Runner] 退出本地游戏时出现异常（忽略）: {exc}")
+                reason = str(req.get("reason") or "触发账号安全验证")
+                print(
+                    f"[Runner][{args.env.upper()}] 因触发账号安全验证（{reason}）已请求退出本地游戏并中止任务，"
+                    "请手动完成验证后重新启动。"
+                )
+                return 1
+
+            try:
+                outcome = handle_local_wait(req, local_game, lambda: stop_requested)
+            except LocalGameError as exc:
+                print(f"[Runner] ❌ 本地休眠/唤醒失败: {exc}")
+                return 1
+            if outcome is LocalWaitOutcome.STOPPED:
+                print("[Runner] 本地休眠期间收到停止信号，退出循环")
+                return 0
+            print(
+                f"[Runner][{args.env.upper()}] 本地等待结束（{outcome.value}），正在重新绑定游戏窗口..."
+            )
+            try:
+                controller = _connect_and_bind(tasker)
+            except LocalGameError as exc:
+                print(f"[Runner] ❌ 重新绑定本地游戏窗口失败: {exc}")
+                return 1
+            consecutive_rebinds = 0
+            continue
 
         if action == "close_shell_and_sleep":
             consecutive_rebinds = 0

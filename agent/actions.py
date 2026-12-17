@@ -1060,6 +1060,18 @@ class BlackSiteCraftOrchestrator(CustomAction):
             self._consecutive_nav_retries = 0
         return remain_times, stash_full_deps, failed_deps
 
+    def _sleep_online(self, context: Context, total_sec: int) -> None:
+        wake_at = datetime.now() + timedelta(seconds=total_sec)
+        print(
+            f"[MaaCraft] 本地模式等待 "
+            f"{total_sec // 3600}:{(total_sec % 3600) // 60:02d}:{total_sec % 60:02d} "
+            f"（预计 {wake_at.strftime('%H:%M:%S')} 继续；不发送输入）"
+        )
+        for _ in range(max(0, total_sec)):
+            if context.tasker.stopping:
+                return
+            time.sleep(1)
+
     def _sleep_with_keepalive(self, context: Context, total_sec: int, interval: int) -> None:
         wake_at = datetime.now() + timedelta(seconds=total_sec)
         print(
@@ -1144,16 +1156,27 @@ class BlackSiteCraftOrchestrator(CustomAction):
         loop = bool(params.get("loop", False))
         keepalive_interval = int(params.get("keepalive_interval", 180))
         runner_handles_shell_sleep = bool(params.get("runner_handles_shell_sleep", False))
+        is_local_mode = str(params.get("lifecycle_mode", "cloud")) == "local"
 
         self.last_sleep_request = None
         cycle_idx = int(params.get("cycle_idx", 0))
         while not context.tasker.stopping:
+            current_cycle_idx = cycle_idx
             try:
                 remain_times, stash_full_deps, failed_deps = self._run_one_cycle(context, params, cycle_idx)
             except SecurityVerifyRequiredError as exc:
                 # 账号触发交易安全验证/冻结时绝不继续重连撞墙，若开启了省时长退出则先退游释放时长再安全停止
                 user_cfg = load_user_config()
                 auto_exit_cloud = self._resolve_bool_setting(params, user_cfg, "auto_exit_cloud_on_wait", True)
+                if is_local_mode:
+                    if loop and auto_exit_cloud and runner_handles_shell_sleep and not context.tasker.stopping:
+                        print("[MaaCraft] 检测到交易安全验证，交由 runner 退出本地游戏并停止任务...")
+                        self.last_sleep_request = {
+                            "action": "exit_game_and_stop",
+                            "reason": str(exc),
+                            "cycle_idx": current_cycle_idx,
+                        }
+                    return CustomAction.RunResult(success=False)
                 if loop and auto_exit_cloud and not context.tasker.stopping:
                     print("[MaaCraft] 正在安全退出云游戏以节省时长，等待人工扫码解锁...")
                     if self._exit_cloud_game_for_wait(context) and runner_handles_shell_sleep:
@@ -1168,7 +1191,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     return CustomAction.RunResult(success=True)
                 err_msg = str(exc)
                 print(f"[MaaCraft] ⚠️ 本轮执行异常: {err_msg}")
-                if runner_handles_shell_sleep and loop and not dry_run:
+                if not is_local_mode and runner_handles_shell_sleep and loop and not dry_run:
                     self.last_sleep_request = {
                         "action": "rebind_shell_and_retry",
                         "reason": err_msg,
@@ -1210,6 +1233,24 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 wait_sec = stash_full_retry
             else:
                 wait_sec = 60
+
+            if is_local_mode:
+                sleep_sec = max(30, wait_sec - wake_lead)
+                if auto_exit_cloud and wait_sec >= exit_min_wait and runner_handles_shell_sleep and not context.tasker.stopping:
+                    print(
+                        f"[MaaCraft] 距下次收菜还需 {wait_sec // 3600}:{(wait_sec % 3600) // 60:02d}:{wait_sec % 60:02d} "
+                        f"（>= {exit_min_wait // 60} 分钟），交由 runner 退出本地游戏并在到点前唤醒..."
+                    )
+                    self.last_sleep_request = {
+                        "action": "exit_game_and_sleep",
+                        "wait_sec": wait_sec,
+                        "sleep_sec": sleep_sec,
+                        "wake_lead": wake_lead,
+                        "cycle_idx": current_cycle_idx,
+                    }
+                    return CustomAction.RunResult(success=True)
+                self._sleep_online(context, wait_sec)
+                continue
 
             if auto_exit_cloud and wait_sec >= exit_min_wait and not context.tasker.stopping:
                 print(

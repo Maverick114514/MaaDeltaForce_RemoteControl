@@ -1,0 +1,697 @@
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence
+
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ERROR_ACCESS_DENIED = 5
+SW_RESTORE = 9
+SW_SHOW = 5
+
+
+@dataclass(frozen=True)
+class LocalGameConfig:
+    launcher_path: Path | None = None
+    launch_timeout_sec: float = 180.0
+    exit_timeout_sec: float = 30.0
+    exit_confirm_delay_sec: float = 3.0
+    launcher_start_labels: tuple[str, ...] = ("启动游戏", "开始游戏", "进入游戏")
+    exit_confirm_labels: tuple[str, ...] = ("确认退出",)
+    poll_interval_sec: float = 0.5
+
+    @classmethod
+    def from_user_config(cls, cfg: Mapping[str, Any]) -> "LocalGameConfig":
+        def _number(key: str, default: float, *, minimum: float = 0.0) -> float:
+            raw = cfg.get(key, default)
+            if isinstance(raw, bool):
+                raise LocalGameError(f"配置项 {key} 必须是非负数字")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise LocalGameError(f"配置项 {key} 必须是非负数字") from exc
+            if value < minimum:
+                raise LocalGameError(f"配置项 {key} 不能小于 {minimum:g}")
+            return value
+
+        def _labels(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+            raw = cfg.get(key, None)
+            if raw is None:
+                return default
+            if isinstance(raw, str):
+                items: Sequence[Any] = (raw,)
+            elif isinstance(raw, (list, tuple)):
+                items = raw
+            else:
+                raise LocalGameError(f"配置项 {key} 必须是文案列表或单个字符串")
+            return tuple(
+                str(item).strip() for item in items if str(item).strip()
+            )
+
+        raw_path = cfg.get("local_launcher_path", "")
+        if raw_path is None:
+            raw_path = ""
+        if not isinstance(raw_path, str):
+            raise LocalGameError("配置项 local_launcher_path 必须是字符串")
+        launcher_path = Path(raw_path.strip()).expanduser() if raw_path.strip() else None
+        return cls(
+            launcher_path=launcher_path,
+            launch_timeout_sec=_number("local_launch_timeout_seconds", 180.0),
+            exit_timeout_sec=_number("local_exit_timeout_seconds", 30.0),
+            exit_confirm_delay_sec=_number("local_exit_confirm_delay_seconds", 3.0),
+            launcher_start_labels=_labels(
+                "local_launcher_start_texts", ("启动游戏", "开始游戏", "进入游戏")
+            ),
+            exit_confirm_labels=_labels("local_exit_confirm_texts", ("确认退出",)),
+            poll_interval_sec=_number("local_poll_interval_seconds", 0.5, minimum=0.01),
+        )
+
+
+@dataclass(frozen=True)
+class TrackedGame:
+    hwnd: int
+    pid: int
+    create_time: int
+    exe_path: str
+
+    def matches_process(self, pid: int, create_time: int) -> bool:
+        return self.pid == pid and self.create_time == create_time
+
+
+@dataclass(frozen=True)
+class TextHit:
+    text: str
+    x: int
+    y: int
+    width: int
+    height: int
+    image_width: int
+    image_height: int
+    score: float
+
+
+class TextLocator(Protocol):
+    def locate(self, hwnd: int, labels: Sequence[str]) -> list[TextHit]: ...
+
+
+class LocalGameError(RuntimeError):
+    pass
+
+
+class Win32Backend:
+    """Windows API 封装；不在导入时访问 ctypes.windll，便于在测试中完全替换。"""
+
+    def _kernel32(self) -> Any:
+        return ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _user32(self) -> Any:
+        return ctypes.WinDLL("user32", use_last_error=True)
+
+    @staticmethod
+    def _identity_for_pid(pid: int, *, raise_on_denied: bool = False) -> tuple[int, str] | None:
+        if sys.platform != "win32" or not pid:
+            return None
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            if raise_on_denied and err == ERROR_ACCESS_DENIED:
+                raise LocalGameError(
+                    f"权限不足，无法读取进程 {pid} 的身份；请使用与启动器/游戏相同的权限运行本程序"
+                )
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_time = wintypes.FILETIME()
+            kernel_time = wintypes.FILETIME()
+            user_time = wintypes.FILETIME()
+            if not kernel32.GetProcessTimes(
+                wintypes.HANDLE(handle),
+                ctypes.byref(creation),
+                ctypes.byref(exit_time),
+                ctypes.byref(kernel_time),
+                ctypes.byref(user_time),
+            ):
+                return None
+            create_time = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+            size = wintypes.DWORD(32768)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(
+                wintypes.HANDLE(handle), 0, buffer, ctypes.byref(size)
+            ):
+                exe_path = ""
+            else:
+                exe_path = buffer.value
+            return int(create_time), exe_path
+        finally:
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+    @staticmethod
+    def _window_pid(hwnd: int) -> int:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(pid))
+        return int(pid.value)
+
+    @staticmethod
+    def _window_text(hwnd: int, *, class_name: bool = False) -> str:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        buffer = ctypes.create_unicode_buffer(512)
+        if class_name:
+            user32.GetClassNameW(wintypes.HWND(int(hwnd)), buffer, len(buffer))
+        else:
+            user32.GetWindowTextW(wintypes.HWND(int(hwnd)), buffer, len(buffer))
+        return buffer.value
+
+    @staticmethod
+    def _window_area(hwnd: int) -> int:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        rect = wintypes.RECT()
+        if not user32.GetClientRect(wintypes.HWND(int(hwnd)), ctypes.byref(rect)):
+            return 0
+        return max(0, int(rect.right) - int(rect.left)) * max(
+            0, int(rect.bottom) - int(rect.top)
+        )
+
+    def _visible_top_level_windows(self) -> list[int]:
+        if sys.platform != "win32":
+            return []
+        from ctypes import wintypes
+
+        user32 = self._user32()
+        found: list[int] = []
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _callback(hwnd: Any, _lparam: Any) -> bool:
+            if user32.IsWindowVisible(hwnd):
+                found.append(int(hwnd))
+            return True
+
+        callback = enum_proc(_callback)
+        user32.EnumWindows(callback, 0)
+        return found
+
+    def find_game_windows(self) -> list[TrackedGame]:
+        if sys.platform != "win32":
+            return []
+        games: list[TrackedGame] = []
+        for hwnd in self._visible_top_level_windows():
+            if self._window_text(hwnd, class_name=True) != "UnrealWindow":
+                continue
+            if "三角洲行动" not in self._window_text(hwnd):
+                continue
+            pid = self._window_pid(hwnd)
+            identity = self._identity_for_pid(pid, raise_on_denied=True)
+            if identity is None:
+                continue
+            create_time, exe_path = identity
+            games.append(
+                TrackedGame(
+                    hwnd=int(hwnd),
+                    pid=int(pid),
+                    create_time=int(create_time),
+                    exe_path=exe_path,
+                )
+            )
+        return games
+
+    def find_launcher_window(self, path: Path, launched_pid: int | None = None) -> int | None:
+        if sys.platform != "win32":
+            return None
+        target_path = os.path.normcase(os.path.normpath(str(path)))
+        candidates: list[tuple[int, int]] = []
+        for hwnd in self._visible_top_level_windows():
+            pid = self._window_pid(hwnd)
+            if not pid:
+                continue
+            identity = self._identity_for_pid(pid)
+            exe_path = identity[1] if identity else ""
+            same_path = bool(exe_path) and os.path.normcase(
+                os.path.normpath(exe_path)
+            ) == target_path
+            same_launch = launched_pid is not None and pid == int(launched_pid) and (
+                not target_path or not exe_path or same_path
+            )
+            if same_path or same_launch:
+                candidates.append((self._window_area(hwnd), hwnd))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return int(candidates[0][1])
+
+    def process_alive(self, target: TrackedGame) -> bool:
+        identity = self._identity_for_pid(target.pid, raise_on_denied=True)
+        if identity is None:
+            return False
+        if not target.matches_process(target.pid, identity[0]):
+            return False
+        if target.exe_path and identity[1]:
+            return os.path.normcase(os.path.normpath(target.exe_path)) == os.path.normcase(
+                os.path.normpath(identity[1])
+            )
+        return True
+
+    def start_process(self, path: Path) -> int:
+        if not path.is_file():
+            raise LocalGameError(f"启动器文件不存在: {path}")
+        try:
+            process = subprocess.Popen(
+                [str(path)],
+                cwd=str(path.parent),
+                close_fds=True,
+            )
+        except OSError as exc:
+            raise LocalGameError(f"启动启动器失败: {exc}") from exc
+        return int(process.pid)
+
+    def ensure_foreground(self, hwnd: int) -> bool:
+        if sys.platform != "win32":
+            return False
+        user32 = self._user32()
+        kernel32 = self._kernel32()
+        hwnd = int(hwnd)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+        if int(user32.GetForegroundWindow() or 0) == hwnd:
+            return True
+
+        current_thread = kernel32.GetCurrentThreadId()
+        foreground = user32.GetForegroundWindow()
+        target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+        foreground_thread = (
+            user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        )
+        attached: list[int] = []
+        try:
+            for thread_id in (foreground_thread, target_thread):
+                if thread_id and thread_id != current_thread and thread_id not in attached:
+                    if user32.AttachThreadInput(current_thread, thread_id, True):
+                        attached.append(int(thread_id))
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            for thread_id in reversed(attached):
+                user32.AttachThreadInput(current_thread, thread_id, False)
+
+        for _ in range(10):
+            if int(user32.GetForegroundWindow() or 0) == hwnd:
+                return True
+            time.sleep(0.05)
+        return False
+
+    @staticmethod
+    def _send_inputs(inputs: list[Any]) -> bool:
+        if sys.platform != "win32" or not inputs:
+            return False
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        array_type = type(inputs[0]) * len(inputs)
+        array = array_type(*inputs)
+        user32.SendInput.argtypes = (
+            wintypes.UINT,
+            ctypes.POINTER(type(inputs[0])),
+            ctypes.c_int,
+        )
+        user32.SendInput.restype = wintypes.UINT
+        sent = user32.SendInput(len(inputs), array, ctypes.sizeof(type(inputs[0])))
+        return int(sent) == len(inputs)
+
+    def send_alt_f4(self) -> None:
+        if sys.platform != "win32":
+            raise LocalGameError("当前平台不支持 SendInput")
+        from ctypes import wintypes
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class INPUT(ctypes.Structure):
+            class _InputUnion(ctypes.Union):
+                _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
+
+            _anonymous_ = ("u",)
+            _fields_ = [("type", wintypes.DWORD), ("u", _InputUnion)]
+
+        def _key(vk: int, up: bool = False) -> Any:
+            event = INPUT()
+            event.type = 1  # INPUT_KEYBOARD
+            event.ki = KEYBDINPUT(
+                wVk=vk,
+                wScan=0,
+                dwFlags=0x0002 if up else 0,
+                time=0,
+                dwExtraInfo=0,
+            )
+            return event
+
+        events = [_key(0x12), _key(0x73), _key(0x73, up=True), _key(0x12, up=True)]
+        if not self._send_inputs(events):
+            raise LocalGameError("SendInput 发送 Alt+F4 失败")
+
+    def click_hit(self, hwnd: int, hit: TextHit) -> bool:
+        if sys.platform != "win32":
+            return False
+        from ctypes import wintypes
+
+        user32 = self._user32()
+        hwnd = int(hwnd)
+        if int(user32.GetForegroundWindow() or 0) != hwnd:
+            return False
+        rect = wintypes.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            return False
+        origin = wintypes.POINT(0, 0)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+            return False
+        width = int(rect.right) - int(rect.left)
+        height = int(rect.bottom) - int(rect.top)
+        if width <= 0 or height <= 0 or hit.image_width <= 0 or hit.image_height <= 0:
+            return False
+        center_x = hit.x + hit.width / 2.0
+        center_y = hit.y + hit.height / 2.0
+        screen_x = int(origin.x) + int(round(center_x * width / hit.image_width))
+        screen_y = int(origin.y) + int(round(center_y * height / hit.image_height))
+        screen_x = max(int(origin.x), min(screen_x, int(origin.x) + width - 1))
+        screen_y = max(int(origin.y), min(screen_y, int(origin.y) + height - 1))
+        if not user32.SetCursorPos(screen_x, screen_y):
+            return False
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class INPUT(ctypes.Structure):
+            class _InputUnion(ctypes.Union):
+                _fields_ = [("mi", MOUSEINPUT)]
+
+            _anonymous_ = ("u",)
+            _fields_ = [("type", wintypes.DWORD), ("u", _InputUnion)]
+
+        def _mouse(flags: int) -> Any:
+            event = INPUT()
+            event.type = 0  # INPUT_MOUSE
+            event.mi = MOUSEINPUT(
+                dx=0,
+                dy=0,
+                mouseData=0,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=0,
+            )
+            return event
+
+        return self._send_inputs([_mouse(0x0002), _mouse(0x0004)])
+
+
+class LocalWaitOutcome(Enum):
+    WOKE = "woke"
+    KEPT_ONLINE = "kept_online"
+    STOPPED = "stopped"
+
+
+class LocalGameSession:
+    def __init__(
+        self,
+        config: LocalGameConfig,
+        *,
+        text_locator: TextLocator | None = None,
+        backend: Win32Backend | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        self.config = config
+        self._text_locator = text_locator
+        self.backend = backend or Win32Backend()
+        self._clock = clock or time.monotonic
+        self._sleep = sleep_fn or (lambda seconds: time.sleep(seconds))
+        self._current: TrackedGame | None = None
+
+    @property
+    def current(self) -> TrackedGame | None:
+        return self._current
+
+    def _select_game(self, games: Sequence[TrackedGame]) -> TrackedGame:
+        if len(games) != 1:
+            raise LocalGameError(
+                f"检测到 {len(games)} 个《三角洲行动》本地游戏窗口，无法确定要接管哪一个；请只保留一个客户端"
+            )
+        return games[0]
+
+    def ensure_running(self) -> TrackedGame:
+        existing = self.backend.find_game_windows()
+        if existing:
+            game = self._select_game(existing)
+            self._current = game
+            print(
+                f"[LocalGame] 已接管现有游戏窗口 hwnd={game.hwnd} pid={game.pid}",
+                flush=True,
+            )
+            return game
+
+        path = self.config.launcher_path
+        if path is None:
+            raise LocalGameError("未配置本地启动器路径 local_launcher_path，无法启动游戏")
+        path = Path(path)
+        if not path.is_file():
+            raise LocalGameError(f"本地启动器路径不存在或不是文件: {path}")
+
+        launcher_hwnd = self.backend.find_launcher_window(path)
+        launched_pid: int | None = None
+        if launcher_hwnd is None:
+            launched_pid = self.backend.start_process(path)
+            print(f"[LocalGame] 已启动启动器 pid={launched_pid}: {path}", flush=True)
+
+        deadline = self._clock() + self.config.launch_timeout_sec
+        clicked = False
+        while True:
+            if not clicked:
+                if launcher_hwnd is None:
+                    launcher_hwnd = self.backend.find_launcher_window(
+                        path, launched_pid=launched_pid
+                    )
+                if launcher_hwnd is not None:
+                    if self.backend.ensure_foreground(launcher_hwnd):
+                        if self._text_locator is not None:
+                            hits = self._text_locator.locate(
+                                launcher_hwnd, self.config.launcher_start_labels
+                            )
+                            if len(hits) > 1:
+                                raise LocalGameError(
+                                    f"启动器窗口同时出现 {len(hits)} 个启动按钮文案，无法确定点击目标；未点击"
+                                )
+                            if len(hits) == 1:
+                                if not self.backend.click_hit(launcher_hwnd, hits[0]):
+                                    print(
+                                        "[LocalGame] 点击启动器开始按钮失败，将继续等待重试",
+                                        flush=True,
+                                    )
+                                else:
+                                    clicked = True
+                                    print(
+                                        f"[LocalGame] 已点击启动器按钮「{hits[0].text}」，等待游戏窗口",
+                                        flush=True,
+                                    )
+
+            games = self.backend.find_game_windows()
+            if games:
+                game = self._select_game(games)
+                self._current = game
+                print(
+                    f"[LocalGame] 游戏窗口已就绪 hwnd={game.hwnd} pid={game.pid} exe={game.exe_path}",
+                    flush=True,
+                )
+                return game
+
+            if self._clock() >= deadline:
+                raise LocalGameError(
+                    f"等待本地游戏窗口超时（{self.config.launch_timeout_sec:g} 秒）；"
+                    "启动器可能仍在运行，未强制结束。请检查登录/更新/防作弊弹窗，"
+                    "或调整 local_launcher_start_texts"
+                )
+            self._sleep(self.config.poll_interval_sec)
+
+    def is_current_alive(self) -> bool:
+        target = self._current
+        if target is None:
+            return False
+        return bool(self.backend.process_alive(target))
+
+    def _confirmation_hits(self, target: TrackedGame) -> list[TextHit]:
+        if self._text_locator is None:
+            return []
+        return self._text_locator.locate(target.hwnd, self.config.exit_confirm_labels)
+
+    def exit_game(self) -> bool:
+        target = self._current
+        if target is None:
+            games = self.backend.find_game_windows()
+            if not games:
+                return True
+            if len(games) != 1:
+                print(
+                    f"[LocalGame] 检测到 {len(games)} 个游戏窗口，无法确定退出目标",
+                    flush=True,
+                )
+                return False
+            target = games[0]
+            self._current = target
+
+        try:
+            alive = self.backend.process_alive(target)
+        except LocalGameError as exc:
+            print(f"[LocalGame] 校验游戏进程失败: {exc}", flush=True)
+            return False
+        if not alive:
+            self._current = None
+            print("[LocalGame] 游戏进程已退出", flush=True)
+            return True
+
+        if not self.backend.ensure_foreground(target.hwnd):
+            print("[LocalGame] 无法将游戏窗口切到前台，已取消退出", flush=True)
+            return False
+
+        try:
+            self.backend.send_alt_f4()
+        except LocalGameError as exc:
+            print(f"[LocalGame] 发送 Alt+F4 失败: {exc}", flush=True)
+            return False
+
+        if self.config.exit_confirm_delay_sec > 0:
+            self._sleep(self.config.exit_confirm_delay_sec)
+
+        if self._text_locator is not None:
+            hits = self._confirmation_hits(target)
+            if len(hits) > 1:
+                print(
+                    f"[LocalGame] 退出确认弹窗出现 {len(hits)} 个确认文案，无法确定点击目标；未点击",
+                    flush=True,
+                )
+                return False
+            if len(hits) == 1:
+                if not self.backend.ensure_foreground(target.hwnd):
+                    print("[LocalGame] 退出确认时无法保持窗口在前台", flush=True)
+                    return False
+                if not self.backend.click_hit(target.hwnd, hits[0]):
+                    print("[LocalGame] 点击退出确认按钮失败", flush=True)
+                    return False
+                print(f"[LocalGame] 已点击退出确认「{hits[0].text}」", flush=True)
+
+        deadline = self._clock() + self.config.exit_timeout_sec
+        while True:
+            try:
+                alive = self.backend.process_alive(target)
+            except LocalGameError as exc:
+                print(f"[LocalGame] 校验游戏进程失败: {exc}", flush=True)
+                return False
+            if not alive:
+                self._current = None
+                print("[LocalGame] 游戏已退出", flush=True)
+                return True
+            if self._clock() >= deadline:
+                break
+            self._sleep(self.config.poll_interval_sec)
+
+        try:
+            alive = self.backend.process_alive(target)
+        except LocalGameError as exc:
+            print(f"[LocalGame] 校验游戏进程失败: {exc}", flush=True)
+            return False
+        if not alive:
+            self._current = None
+            print("[LocalGame] 游戏已退出", flush=True)
+            return True
+        print(
+            f"[LocalGame] 等待游戏退出超时（{self.config.exit_timeout_sec:g} 秒）；"
+            "未强制结束进程，请检查退出确认弹窗或游戏状态",
+            flush=True,
+        )
+        return False
+
+
+def handle_local_wait(
+    request: Mapping[str, Any],
+    session: LocalGameSession,
+    stop_check: Callable[[], bool],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    log_fn: Callable[[str], None] = print,
+) -> LocalWaitOutcome:
+    """执行 runner 请求的本地退游、休眠与唤醒；停止只在休眠中被响应。"""
+    if request.get("action") != "exit_game_and_sleep":
+        raise LocalGameError(f"不支持的本地等待请求: {request!r}")
+
+    def _sleep_and_check(total_sec: float) -> bool:
+        remaining = max(0.0, float(total_sec))
+        while remaining > 0:
+            if stop_check():
+                return True
+            step = min(1.0, remaining)
+            sleep_fn(step)
+            remaining -= step
+        return bool(stop_check())
+
+    if stop_check():
+        log_fn("[LocalGame] 收到停止请求，不退出游戏")
+        return LocalWaitOutcome.STOPPED
+
+    try:
+        exited = bool(session.exit_game())
+    except Exception as exc:
+        log_fn(f"[LocalGame] 退出本地游戏失败（保留游戏在线）: {exc}")
+        exited = False
+
+    if not exited:
+        wait_sec = max(0.0, float(request.get("wait_sec", 0.0)))
+        log_fn("[LocalGame] 退出未确认，保持游戏在线等待到下一轮")
+        if _sleep_and_check(wait_sec):
+            log_fn("[LocalGame] 等待中收到停止请求")
+            return LocalWaitOutcome.STOPPED
+        return LocalWaitOutcome.KEPT_ONLINE
+
+    sleep_sec = max(0.0, float(request.get("sleep_sec", 0.0)))
+    if _sleep_and_check(sleep_sec):
+        log_fn("[LocalGame] 休眠中收到停止请求，不重新启动游戏")
+        return LocalWaitOutcome.STOPPED
+
+    session.ensure_running()
+    log_fn("[LocalGame] 已重新启动游戏，继续执行任务")
+    return LocalWaitOutcome.WOKE

@@ -189,6 +189,124 @@ class OrchestratorRegressionTests(unittest.TestCase):
         self.assertTrue(res_rebind.success)
         self.assertEqual(self.action.last_sleep_request["action"], "rebind_shell_and_retry")
 
+    def test_local_wait_requests_runner_exit_and_wake(self) -> None:
+        self.action._run_one_cycle = Mock(return_value=([3600], set(), set()))
+        self.action._exit_cloud_game_for_wait = Mock(return_value=True)
+        argv = SimpleNamespace(
+            custom_action_param=json.dumps(
+                {
+                    "loop": True,
+                    "dry_run": False,
+                    "runner_handles_shell_sleep": True,
+                    "auto_exit_cloud_on_wait": True,
+                    "lifecycle_mode": "local",
+                    "cycle_idx": 1,
+                }
+            )
+        )
+        result = self.action.run(self.context, argv)
+        self.assertTrue(result.success)
+        self.assertEqual(
+            self.action.last_sleep_request,
+            {
+                "action": "exit_game_and_sleep",
+                "wait_sec": 3630,
+                "sleep_sec": 3480,
+                "wake_lead": 150,
+                "cycle_idx": 1,
+            },
+        )
+        self.action._exit_cloud_game_for_wait.assert_not_called()
+
+    def test_local_below_threshold_sleeps_online_and_continues(self) -> None:
+        self.action._run_one_cycle = Mock(return_value=([300], set(), set()))
+        self.action._hover = Mock()
+        self.action._sleep_online = Mock(
+            side_effect=lambda *_: setattr(self.context.tasker, "stopping", True)
+        )
+        argv = SimpleNamespace(
+            custom_action_param=json.dumps(
+                {
+                    "loop": True,
+                    "dry_run": False,
+                    "runner_handles_shell_sleep": True,
+                    "auto_exit_cloud_on_wait": True,
+                    "lifecycle_mode": "local",
+                    "cycle_idx": 1,
+                }
+            )
+        )
+        result = self.action.run(self.context, argv)
+        self.assertTrue(result.success)
+        self.assertIsNone(self.action.last_sleep_request)
+        self.action._sleep_online.assert_called_once_with(self.context, 330)
+        self.action._hover.assert_not_called()
+
+    def test_local_without_runner_lifecycle_never_exits(self) -> None:
+        self.action._run_one_cycle = Mock(return_value=([3600], set(), set()))
+        self.action._sleep_online = Mock(
+            side_effect=lambda *_: setattr(self.context.tasker, "stopping", True)
+        )
+        argv = SimpleNamespace(
+            custom_action_param=json.dumps(
+                {
+                    "loop": True,
+                    "dry_run": False,
+                    "runner_handles_shell_sleep": False,
+                    "auto_exit_cloud_on_wait": True,
+                    "lifecycle_mode": "local",
+                            "cycle_idx": 1,
+                }
+            )
+        )
+        result = self.action.run(self.context, argv)
+        self.assertTrue(result.success)
+        self.assertIsNone(self.action.last_sleep_request)
+        self.action._sleep_online.assert_called_once_with(self.context, 3630)
+
+    def test_local_security_verify_requests_exit_and_stop(self) -> None:
+        self.action._run_one_cycle = Mock(side_effect=SecurityVerifyRequiredError("G.T.I. SECURITY"))
+        argv = SimpleNamespace(
+            custom_action_param=json.dumps(
+                {
+                    "loop": True,
+                    "dry_run": False,
+                    "runner_handles_shell_sleep": True,
+                    "auto_exit_cloud_on_wait": True,
+                    "lifecycle_mode": "local",
+                    "cycle_idx": 0,
+                }
+            )
+        )
+        result = self.action.run(self.context, argv)
+        self.assertFalse(result.success)
+        self.assertEqual(
+            self.action.last_sleep_request,
+            {
+                "action": "exit_game_and_stop",
+                "reason": "G.T.I. SECURITY",
+                "cycle_idx": 0,
+            },
+        )
+
+    def test_local_cycle_exception_fails_without_rebind(self) -> None:
+        self.action._run_one_cycle = Mock(side_effect=RuntimeError("capture failed"))
+        argv = SimpleNamespace(
+            custom_action_param=json.dumps(
+                {
+                    "loop": True,
+                    "dry_run": False,
+                    "runner_handles_shell_sleep": True,
+                    "auto_exit_cloud_on_wait": True,
+                    "lifecycle_mode": "local",
+                    "cycle_idx": 0,
+                }
+            )
+        )
+        result = self.action.run(self.context, argv)
+        self.assertFalse(result.success)
+        self.assertIsNone(self.action.last_sleep_request)
+
     def test_per_bench_realtime_bench_state_saves_without_drift(self) -> None:
         initial_statuses = {
             "tech": (-1, "completed"),
