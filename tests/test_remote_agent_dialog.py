@@ -159,6 +159,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
                 "plan_mode": "queue",
                 "env": "prod",
                 "profit_level": "1",
+                "remote_task_kind": 0,
             },
         )
         task_config = self.state.saved_user[0]
@@ -276,6 +277,107 @@ class RemoteAgentDialogTests(unittest.TestCase):
             self.state.remote_receipts_changed.emit()
             self.assertEqual(set_plain.call_count, 1)
 
+    def test_dialog_exposes_save_buttons_and_section_navigation(self):
+        dialog = self._dialog()
+        self.assertEqual(dialog.btn_save_connection.text(), "保存连接设置")
+        self.assertEqual(dialog.btn_save_task.text(), "保存任务设置")
+        self.assertEqual(len(dialog.nav_buttons), 4)
+        self.assertEqual(dialog.page_stack.count(), 4)
+        dialog.btn_save_connection.setFocus()
+        dialog._set_page(1)
+        self.assertEqual(dialog.page_stack.currentIndex(), 1)
+        self.assertTrue(dialog.nav_buttons[1].isChecked())
+        self.assertTrue(dialog.connection_action_bar.isHidden())
+        self.assertFalse(dialog.task_action_bar.isHidden())
+        dialog._set_page(0)
+        self.assertFalse(dialog.connection_action_bar.isHidden())
+        self.assertTrue(dialog.task_action_bar.isHidden())
+
+    def test_save_connection_settings_button_persists_without_starting_task(self):
+        dialog = self._dialog()
+        dialog.edit_url.setText("https://saved-agent.example:9443")
+        dialog.edit_ca.setText("")
+        env = dict(os.environ)
+        env["DFMAA_AGENT_TOKEN"] = TOKEN
+        with mock.patch.dict(os.environ, env, clear=True):
+            dialog.btn_save_connection.click()
+        self.assertEqual(
+            self.state.saved_gui[-1],
+            {
+                "run_mode": "remote",
+                "remote_agent_url": "https://saved-agent.example:9443",
+                "remote_agent_ca_file": "",
+            },
+        )
+        self.assertEqual(self.state.started, [])
+        self.assertEqual(self.state.saved_user, [])
+        self.assertIn("连接设置已保存到本机", dialog.notice_lbl.text())
+        self.assertIn("已保存到本机", dialog.conn_save_state_lbl.text())
+
+        dialog.edit_url.setText("https://changed-agent.example:9443")
+        self.assertIn("未保存", dialog.conn_save_state_lbl.text())
+
+    def test_save_task_settings_button_persists_fields_without_starting_task(self):
+        dialog = self._dialog()
+        dialog.combo_task.setCurrentIndex(2)
+        dialog.combo_plan.setCurrentIndex(1)
+        dialog.combo_env.setCurrentIndex(1)
+        dialog.combo_level.setCurrentIndex(1)
+        dialog.sw_auto_exit.setChecked(False)
+        dialog.spin_exit_min.setValue(600)
+        dialog.spin_wake_lead.setValue(120)
+        dialog.spin_keepalive.setValue(60)
+        dialog.spin_stash_retry.setValue(3600)
+        dialog.edit_webhook.setText("https://hook.example/save")
+        dialog.queue_edits["medical"].setPlainText("止痛药 | 3")
+        dialog.btn_save_task.click()
+        self.assertEqual(self.state.started, [])
+        self.assertEqual(
+            self.state.saved_gui[-1],
+            {
+                "plan_mode": "queue",
+                "env": "dev",
+                "profit_level": "1",
+                "remote_task_kind": 2,
+            },
+        )
+        task_config = self.state.saved_user[-1]
+        self.assertEqual(set(task_config), set(DEFAULT_TASK_CONFIG))
+        self.assertEqual(task_config["medical"], [["止痛药", 3]])
+        self.assertFalse(task_config["auto_exit_cloud_on_wait"])
+        self.assertEqual(task_config["cloud_keepalive_interval"], 60)
+        self.assertEqual(task_config["notify_webhook_url"], "https://hook.example/save")
+        self.assertIn("任务设置已保存到本机", dialog.notice_lbl.text())
+        self.assertIn("已保存到本机", dialog.task_save_state_lbl.text())
+
+        dialog.spin_keepalive.setValue(90)
+        self.assertIn("未保存", dialog.task_save_state_lbl.text())
+
+    def test_save_connection_rejects_invalid_url_without_saving(self):
+        dialog = self._dialog()
+        dialog.edit_url.setText("http://agent.example:8765")
+        env = dict(os.environ)
+        env["DFMAA_AGENT_TOKEN"] = TOKEN
+        with mock.patch.dict(os.environ, env, clear=True):
+            dialog.btn_save_connection.click()
+        self.assertEqual(self.state.saved_gui, [])
+        self.assertIn("https", dialog.notice_lbl.text())
+
+    def test_save_task_rejects_invalid_queue_without_saving(self):
+        dialog = self._dialog()
+        dialog.queue_edits["tech"].setPlainText("没有分隔符")
+        dialog.btn_save_task.click()
+        self.assertEqual(self.state.saved_gui, [])
+        self.assertEqual(self.state.saved_user, [])
+        self.assertIn("缺少分隔符", dialog.notice_lbl.text())
+
+    def test_saved_task_kind_and_navigation_page_are_restored(self):
+        self.state.gui_settings["remote_task_kind"] = 2
+        dialog = self._dialog()
+        self.assertEqual(dialog.combo_task.currentIndex(), 2)
+        self.assertIn("仅识别状态", dialog.task_summary_lbl.text())
+        self.assertEqual(dialog.page_stack.currentIndex(), 0)
+
     def test_start_button_disabled_while_task_running(self):
         self.state.is_running = True
         dialog = self._dialog()
@@ -330,6 +432,9 @@ class DashboardRemoteAgentUiTests(unittest.TestCase):
             self.page.btn_remote_agent.click()
         dialog_cls.assert_called_once_with(self.state, self.page.window())
         dialog_cls.return_value.exec.assert_called_once_with()
+
+    def test_state_defaults_include_remote_task_kind(self):
+        self.assertEqual(self.state.gui_settings.get("remote_task_kind"), 0)
 
     def test_dashboard_shows_remote_result_even_in_local_mode(self):
         self.assertFalse(self.page.remote_result_card.isHidden())

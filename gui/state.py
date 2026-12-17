@@ -111,6 +111,7 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "run_mode": "local",  # local | remote
     "remote_agent_url": "",
     "remote_agent_ca_file": "",
+    "remote_task_kind": 0,  # 0 loop | 1 once | 2 dry_run | 3 enter
 }
 
 
