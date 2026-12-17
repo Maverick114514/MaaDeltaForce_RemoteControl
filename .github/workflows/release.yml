@@ -146,6 +146,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: MaaDeltaForce ${{ steps.meta.outputs.tag }}
           body_path: release\RELEASE_NOTES.md
           generate_release_notes: false
