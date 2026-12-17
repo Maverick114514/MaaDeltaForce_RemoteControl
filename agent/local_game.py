@@ -255,7 +255,9 @@ class Win32Backend:
         return int(candidates[0][1])
 
     def process_alive(self, target: TrackedGame) -> bool:
-        identity = self._identity_for_pid(target.pid, raise_on_denied=True)
+        from agent.win32_process import get_process_identity
+
+        identity = get_process_identity(target.pid)
         if identity is None:
             return False
         if not target.matches_process(target.pid, identity[0]):
