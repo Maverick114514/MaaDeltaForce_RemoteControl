@@ -303,6 +303,15 @@ $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 - 运行中同一时间只接受一个任务；不同的 `request_id` 在忙碌时返回冲突，不启动第二个 runner。
 - 远程桌面软件窗口模式、多设备批量管理、服务器主动推送与离线队列不在本计划范围内。
 
+### 6. Android 控制端
+
+仓库的 [android/](android/README.md) 目录提供一个独立的 Android App（纯 Java + Android Framework，minSdk 26），通过同一套 `/v1/commands` 协议控制远端 Agent，方便在手机上查看状态/日志、启动任务和停止任务。它不传输远程桌面画面，也不在本机运行游戏。
+
+- App 内可配置 Agent URL、令牌与 CA 证书；令牌使用 Android Keystore 加密保存。**非回环地址必须使用 HTTPS**（推荐 Tailscale HTTPS 或远端 Agent 自带 TLS），自签名证书需在 App 中导入 CA PEM。
+- 控制页支持启动/停止/刷新和启动回执；任务页可编辑与桌面端相同的 10 项任务配置；日志页按 `seq` 增量读取。
+- 启动请求在超时/5xx 等不确定失败后会保留 `request_id` 与 payload，重试时复用同一个 `request_id` 实现幂等；放弃本机记录不会停止远端任务。
+- App 只在前台轮询，不包含后台服务或推送通知；关闭 App 不会停止远端任务。构建与完整使用说明见 [android/README.md](android/README.md)。
+
 ---
 
 ## ⚠️ 免责声明与风险提示
@@ -368,6 +377,7 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ├── resource/                   # Pipeline JSON、PP-OCRv6 模型、模板与品牌图标
 ├── cloud-shell/                # WebView2 云游戏外壳程序与注入脚本
 ├── cloudflare/                 # Cloudflare Worker + R2 脱敏反馈服务端
+├── android/                    # 独立 Android 远端控制 App（Java + Android SDK）
 ├── config/                     # MaaFramework 全局选项与排除清单
 ├── scripts/                    # 开发调试用辅助脚本
 └── tools/                      # 便携包构建、Release Notes 生成与 Inno Setup 脚本

@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:paddingTop="8dp"
+    android:paddingBottom="18dp"
+    android:scrollbars="none">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <LinearLayout style="@style/Card">
+
+            <TextView
+                style="@style/Label.Section"
+                android:text="当前任务" />
+
+            <TextView
+                android:id="@+id/tv_task_summary"
+                style="@style/Label.Body"
+                android:layout_marginTop="8dp"
+                android:text="无人值守循环（按规划模式）· prod · 全部" />
+
+            <TextView
+                android:id="@+id/tv_task_params"
+                style="@style/Label.Muted"
+                android:layout_marginTop="4dp"
+                android:text="队列配置与自动化参数在「任务」页设置，启动前会自动校验并保存。" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/Card">
+
+            <TextView
+                style="@style/Label.Section"
+                android:text="远端状态" />
+
+            <TextView
+                android:id="@+id/tv_remote_state"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="尚未连接"
+                android:textColor="@color/muted"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_remote_job"
+                style="@style/Label.Body"
+                android:layout_marginTop="6dp"
+                android:text="设备：—" />
+
+            <TextView
+                android:id="@+id/tv_remote_detail"
+                style="@style/Label.Muted"
+                android:layout_marginTop="4dp"
+                android:text="配置连接后点「刷新状态」查看远端设备。" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/Card">
+
+            <Button
+                android:id="@+id/btn_start"
+                style="@style/Btn.Primary"
+                android:text="启动远端任务" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_stop"
+                    style="@style/Btn.Danger"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="停止任务" />
+
+                <Space
+                    android:layout_width="8dp"
+                    android:layout_height="1dp" />
+
+                <Button
+                    android:id="@+id/btn_refresh"
+                    style="@style/Btn.Secondary"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="刷新状态" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/pending_box"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tv_pending"
+                    style="@style/Label.Body"
+                    android:text="上次启动请求的结果未知，重试会沿用同一请求 ID，避免重复启动。"
+                    android:textColor="@color/amber" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btn_retry_start"
+                        style="@style/Btn.Primary"
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:text="重试启动" />
+
+                    <Space
+                        android:layout_width="8dp"
+                        android:layout_height="1dp" />
+
+                    <Button
+                        android:id="@+id/btn_abandon_start"
+                        style="@style/Btn.Secondary"
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:text="放弃" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout style="@style/Card">
+
+            <TextView
+                style="@style/Label.Section"
+                android:text="最近回执" />
+
+            <TextView
+                android:id="@+id/tv_receipt"
+                style="@style/Label.Body"
+                android:layout_marginTop="8dp"
+                android:text="暂无回执。" />
+
+            <Button
+                android:id="@+id/btn_open_logs"
+                style="@style/Btn.Secondary"
+                android:layout_marginTop="10dp"
+                android:text="查看执行日志" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

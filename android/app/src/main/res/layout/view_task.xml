@@ -1,0 +1,354 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:paddingTop="8dp"
+    android:paddingBottom="18dp"
+    android:scrollbars="none">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <LinearLayout style="@style/Card">
+
+            <TextView
+                style="@style/Label.Section"
+                android:text="任务类型与运行参数" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="任务类型" />
+
+            <RadioGroup
+                android:id="@+id/task_group"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/rb_task_loop"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/accent"
+                    android:text="无人值守循环（自动收菜/制造/等待保活）"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_task_once"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/accent"
+                    android:text="单次制造"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_task_dry"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/accent"
+                    android:text="仅识别状态 (Dry-Run)"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_task_enter"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/accent"
+                    android:text="自动进入特勤处（单次导航）"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+            </RadioGroup>
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="规划/队列模式" />
+
+            <RadioGroup
+                android:id="@+id/plan_group"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/rb_plan_profit"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:buttonTint="@color/accent"
+                    android:text="规划模式"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_plan_queue"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:buttonTint="@color/accent"
+                    android:text="队列模式"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+            </RadioGroup>
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="运行环境" />
+
+            <RadioGroup
+                android:id="@+id/env_group"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/rb_env_prod"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:buttonTint="@color/accent"
+                    android:text="正式 (prod)"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_env_dev"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:buttonTint="@color/accent"
+                    android:text="测试 (dev)"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+            </RadioGroup>
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="收益档位" />
+
+            <Spinner
+                android:id="@+id/spinner_level"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_input"
+                android:minHeight="46dp"
+                android:paddingLeft="8dp"
+                android:paddingRight="8dp" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/Card">
+
+            <TextView
+                style="@style/Label.Section"
+                android:text="制造队列（每行：物品名, 数量；-1 表示不限）" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="技术中心 (tech)" />
+
+            <EditText
+                android:id="@+id/edit_tech"
+                style="@style/Input"
+                android:fontFamily="monospace"
+                android:gravity="top|start"
+                android:hint="例如：聚碳酸酯, 5"
+                android:importantForAutofill="no"
+                android:inputType="textMultiLine"
+                android:minLines="2" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="工作台 (work)" />
+
+            <EditText
+                android:id="@+id/edit_work"
+                style="@style/Input"
+                android:fontFamily="monospace"
+                android:gravity="top|start"
+                android:hint="例如：精密零件, 3"
+                android:importantForAutofill="no"
+                android:inputType="textMultiLine"
+                android:minLines="2" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="医疗室 (medical)" />
+
+            <EditText
+                android:id="@+id/edit_medical"
+                style="@style/Input"
+                android:fontFamily="monospace"
+                android:gravity="top|start"
+                android:hint="每行：物品名, 数量"
+                android:importantForAutofill="no"
+                android:inputType="textMultiLine"
+                android:minLines="2" />
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="防具台 (armor)" />
+
+            <EditText
+                android:id="@+id/edit_armor"
+                style="@style/Input"
+                android:fontFamily="monospace"
+                android:gravity="top|start"
+                android:hint="每行：物品名, 数量"
+                android:importantForAutofill="no"
+                android:inputType="textMultiLine"
+                android:minLines="2" />
+
+            <TextView
+                style="@style/Label.Muted"
+                android:layout_marginTop="8dp"
+                android:text="物品名最多 128 字符；数量范围 -1~1000000；每个队列最多 200 项。行内以 # 开头的内容会被忽略。" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/Card">
+
+            <TextView
+                style="@style/Label.Section"
+                android:text="等待、退游与保活" />
+
+            <Switch
+                android:id="@+id/sw_auto_exit"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="长等待时自动退游（之后定时唤醒）"
+                android:textColor="@color/text"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/FieldLabel"
+                        android:text="退游最短等待 (秒)" />
+
+                    <EditText
+                        android:id="@+id/edit_exit_min"
+                        style="@style/Input"
+                        android:importantForAutofill="no"
+                        android:inputType="number"
+                        android:maxLength="5"
+                        android:singleLine="true" />
+                </LinearLayout>
+
+                <Space
+                    android:layout_width="10dp"
+                    android:layout_height="1dp" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/FieldLabel"
+                        android:text="唤醒提前量 (秒)" />
+
+                    <EditText
+                        android:id="@+id/edit_wake_lead"
+                        style="@style/Input"
+                        android:importantForAutofill="no"
+                        android:inputType="number"
+                        android:maxLength="5"
+                        android:singleLine="true" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/FieldLabel"
+                        android:text="保活间隔 (秒)" />
+
+                    <EditText
+                        android:id="@+id/edit_keepalive"
+                        style="@style/Input"
+                        android:importantForAutofill="no"
+                        android:inputType="number"
+                        android:maxLength="4"
+                        android:singleLine="true" />
+                </LinearLayout>
+
+                <Space
+                    android:layout_width="10dp"
+                    android:layout_height="1dp" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/FieldLabel"
+                        android:text="满仓重试间隔 (秒)" />
+
+                    <EditText
+                        android:id="@+id/edit_stash_retry"
+                        style="@style/Input"
+                        android:importantForAutofill="no"
+                        android:inputType="number"
+                        android:maxLength="4"
+                        android:singleLine="true" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <TextView
+                style="@style/FieldLabel"
+                android:text="通知 Webhook URL（可选，http/https）" />
+
+            <EditText
+                android:id="@+id/edit_webhook"
+                style="@style/Input"
+                android:hint="留空表示不发送通知"
+                android:importantForAutofill="no"
+                android:inputType="textUri"
+                android:singleLine="true" />
+
+            <TextView
+                style="@style/Label.Muted"
+                android:layout_marginTop="8dp"
+                android:text="允许范围：退游等待 0~86400、唤醒提前 0~86400、保活 30~1800、满仓重试 60~7200。Webhook 只由远端 Agent 的 runner 发送。" />
+
+            <Button
+                android:id="@+id/btn_save_task"
+                style="@style/Btn.Primary"
+                android:layout_marginTop="12dp"
+                android:text="保存任务配置" />
+
+            <TextView
+                android:id="@+id/tv_task_state"
+                style="@style/Label.Muted"
+                android:layout_marginTop="8dp"
+                android:text="配置只保存在本机；启动任务时会作为 task_config 快照随指令发送到远端。" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>
