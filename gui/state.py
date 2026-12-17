@@ -533,6 +533,7 @@ class AppState(QObject):
     log_entry_received = Signal(object)  # LogEntry
     task_state_changed = Signal(bool, str)  # running, task_label
     remote_status_changed = Signal(str)
+    remote_receipts_changed = Signal()
     benches_updated = Signal()
     profit_plan_updated = Signal(dict)
     excludes_updated = Signal(dict)
@@ -563,6 +564,7 @@ class AppState(QObject):
         self._remote_client: Any = None
         self._remote_job_id: str = ""
         self._remote_status_text: str = ""
+        self.remote_receipts: list[str] = []
         self._current_task_label: str = ""
         self._stdout_buf: bytes = b""
         self._last_capture_mtime: float = 0.0
@@ -891,6 +893,11 @@ class AppState(QObject):
     def _set_remote_status(self, text: str) -> None:
         self._remote_status_text = text
         self.remote_status_changed.emit(text)
+        visible = str(text or "").strip()
+        if visible:
+            self.remote_receipts.append(f"[{datetime.now().strftime('%H:%M:%S')}] {visible}")
+            del self.remote_receipts[:-100]
+            self.remote_receipts_changed.emit()
 
     def start_maa_task(self, task_name: str, task_label: str, *, dry_run: bool = False) -> None:
         if self.is_running:
@@ -1012,8 +1019,7 @@ class AppState(QObject):
         self._current_task_label = ""
         self._cloud_sleeping_until = ""
         text = format_remote_status("started")
-        self._remote_status_text = text
-        self.remote_status_changed.emit(text)
+        self._set_remote_status(text)
         self.log_received.emit(f"[GUI] ✅ {text}（job_id={job_id}）")
         self.task_state_changed.emit(False, "")
         self.toast_requested.emit(
@@ -1028,8 +1034,7 @@ class AppState(QObject):
         self._current_task_label = ""
         self._cloud_sleeping_until = ""
         text = format_remote_status("failed", msg)
-        self._remote_status_text = text
-        self.remote_status_changed.emit(text)
+        self._set_remote_status(text)
         self.log_received.emit(f"[GUI] ❌ {text}")
         self.task_state_changed.emit(False, "")
         self.toast_requested.emit("error", f"远端启动失败：{label or '任务'}", msg)

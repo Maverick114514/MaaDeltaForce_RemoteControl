@@ -227,11 +227,15 @@ class DashboardPage(ScrollArea):
         self.btn_stop = PushButton(FluentIcon.CLOSE, "停止任务", self.hero_card)
         self.btn_stop.setFixedHeight(34)
         self.btn_stop.setEnabled(False)
+        self.btn_remote_agent = PushButton(FluentIcon.ROBOT, "远端 agent", self.hero_card)
+        self.btn_remote_agent.setFixedHeight(34)
+        self.btn_remote_agent.setToolTip("配置并启动远端 Agent 任务，查看启动回执")
 
         btn_row.addWidget(self.btn_loop)
         btn_row.addWidget(self.btn_once)
         btn_row.addWidget(self.btn_dry)
         btn_row.addWidget(self.btn_stop)
+        btn_row.addWidget(self.btn_remote_agent)
         btn_row.addStretch(1)
         hero_layout.addLayout(btn_row)
         layout.addWidget(self.hero_card)
@@ -287,11 +291,22 @@ class DashboardPage(ScrollArea):
         tb_layout.addWidget(self.btn_snap)
         layout.addWidget(toolbar_card)
 
-        # Remote Agent status / connection row (hidden in local mode)
-        self.remote_status_lbl = CaptionLabel("", container)
-        self.remote_status_lbl.setWordWrap(True)
-        self.remote_status_lbl.setVisible(False)
-        layout.addWidget(self.remote_status_lbl)
+        # Remote Agent execution result card (always visible on the dashboard)
+        self.remote_result_card = CardWidget(container)
+        rr_layout = QVBoxLayout(self.remote_result_card)
+        rr_layout.setContentsMargins(16, 10, 16, 10)
+        rr_layout.setSpacing(4)
+        rr_header = QHBoxLayout()
+        rr_header.addWidget(StrongBodyLabel("远端执行结果", self.remote_result_card))
+        rr_header.addStretch(1)
+        rr_header.addWidget(CaptionLabel("启动回执", self.remote_result_card))
+        rr_layout.addLayout(rr_header)
+        self.remote_result_lbl = BodyLabel("暂无远端执行结果", self.remote_result_card)
+        self.remote_result_lbl.setWordWrap(True)
+        self.remote_result_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rr_layout.addWidget(self.remote_result_lbl)
+        self._remote_result_text: str = ""
+        layout.addWidget(self.remote_result_card)
 
         # 4. 4-Bench Live Row (1x4 sleek KPI strip)
         sec_hdr = QHBoxLayout()
@@ -403,6 +418,7 @@ class DashboardPage(ScrollArea):
         self.btn_enter.clicked.connect(lambda: self.state.start_maa_task("EnterBlackSiteEntry", "自动进入特勤处"))
         self.btn_exit_cloud.clicked.connect(lambda: self.state.start_maa_task("ExitCloudGameEntry", "退出云游戏"))
         self.btn_snap.clicked.connect(self.state.capture_now)
+        self.btn_remote_agent.clicked.connect(self._open_remote_agent_dialog)
         self.btn_pv_refresh.clicked.connect(self.state.capture_now)
         self.btn_clear_alert.clicked.connect(self.state.clear_stash_alert)
         self.btn_open_logs.clicked.connect(self.jump_to_logs.emit)
@@ -427,7 +443,7 @@ class DashboardPage(ScrollArea):
         self.hero_sub.setStyleSheet(f"color: {pal['muted']};")
         self.snapshot_hint.setStyleSheet(f"color: {pal['muted']};")
         self.preview_meta.setStyleSheet(f"color: {pal['muted']};")
-        self.remote_status_lbl.setStyleSheet(f"color: {pal['muted']};")
+        self._render_remote_result()
         self.preview_label.setStyleSheet(
             f"background-color: {pal['subtle_bg']};"
             f"border: 1px solid {pal['subtle_border']};"
@@ -510,7 +526,6 @@ class DashboardPage(ScrollArea):
     def _apply_remote_mode_ui(self) -> None:
         remote = self._is_remote_mode()
         native_local = self._is_native_local_mode()
-        self.remote_status_lbl.setVisible(remote)
         self.chk_auto_preview.setEnabled(not remote)
         self.btn_pv_refresh.setEnabled(not remote)
         self.btn_snap.setEnabled(not remote)
@@ -519,11 +534,6 @@ class DashboardPage(ScrollArea):
         if remote:
             self.combo_preview_interval.setEnabled(False)
             self._clear_preview_for_remote()
-            status = ""
-            compose = getattr(self.state, "_compose_remote_status", None)
-            if callable(compose):
-                status = compose()
-            self._on_remote_status_changed(status)
         else:
             auto_pv = bool(self.state.gui_settings.get("preview_auto_refresh", False))
             self.combo_preview_interval.setEnabled(auto_pv)
@@ -531,6 +541,8 @@ class DashboardPage(ScrollArea):
                 cap = self.state._latest_capture_path()
                 if cap.is_file():
                     self._update_preview(str(cap))
+        compose = getattr(self.state, "_compose_remote_status", None)
+        self._on_remote_status_changed(compose() if callable(compose) else "")
         # 切换运行方式后重新同步一次任务按钮/运行徽标，避免把远端模式的禁用状态带回本地模式。
         self._on_task_state_changed(self.state.is_running, self.state._current_task_label)
 
@@ -542,12 +554,32 @@ class DashboardPage(ScrollArea):
         self.preview_meta.setText("远端 Agent")
 
     def _on_remote_status_changed(self, text: str) -> None:
-        if not self._is_remote_mode():
-            self.remote_status_lbl.setVisible(False)
-            return
-        self.remote_status_lbl.setVisible(True)
-        value = str(text or "").strip()
-        self.remote_status_lbl.setText(value or "远端状态：空闲")
+        self._remote_result_text = str(text or "").strip()
+        self._render_remote_result()
+
+    def _render_remote_result(self) -> None:
+        pal = surface_palette()
+        value = self._remote_result_text.strip()
+        if not value:
+            self.remote_result_lbl.setText("暂无远端执行结果")
+            color = pal["muted"]
+        else:
+            self.remote_result_lbl.setText(value)
+            if "成功" in value:
+                color = "#34D399"
+            elif "失败" in value or "错误" in value:
+                color = "#F87171"
+            elif "取消" in value or "可能仍在运行" in value or "超时" in value:
+                color = "#F59E0B"
+            else:
+                color = "#C4B5FD"
+        self.remote_result_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
+
+    def _open_remote_agent_dialog(self) -> None:
+        from gui.remote_agent_dialog import RemoteAgentDialog
+
+        dialog = RemoteAgentDialog(self.state, self.window())
+        dialog.exec()
 
     def _on_env_changed(self, idx: int) -> None:
         self.state.save_gui_settings({"env": "dev" if idx == 1 else "prod"})
