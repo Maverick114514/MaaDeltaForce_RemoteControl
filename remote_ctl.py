@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
 import uuid
 from pathlib import Path
@@ -15,10 +16,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from agent import remote_client as _remote_client_module  # noqa: E402
+from agent.remote_auth import CredentialStore, MIN_TOKEN_LEN  # noqa: E402
 from agent.remote_client import (  # noqa: E402
     RemoteAgentClient,
     RemoteAgentError,
+    generate_pair_code,
     probe_agent_fingerprint,
+    request_agent_pairing,
 )
 from agent.remote_protocol import (  # noqa: E402
     ALLOWED_ENVS,
@@ -55,11 +59,18 @@ def build_start_payload(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="remote_ctl.py",
-        description="控制远端 DFMAA Agent（令牌只从环境变量读取）",
+        description="控制远端 DFMAA Agent（首次 pair 后自动保存本机凭据）",
     )
     parser.add_argument("--url", required=True, help="远端 Agent 的 URL（https 或回环 http）")
     parser.add_argument(
-        "--token-env", default="DFMAA_AGENT_TOKEN", help="保存 Bearer 令牌的环境变量名"
+        "--token-env",
+        default="DFMAA_AGENT_TOKEN",
+        help="可选：兼容旧用法的令牌环境变量名（未设置时读取本机已配对凭据）",
+    )
+    parser.add_argument(
+        "--credential-file",
+        default=None,
+        help="本机凭据存储文件（默认使用系统用户目录；测试/便携时可指定）",
     )
     parser.add_argument("--ca-file", default=None, help="自签名证书使用的 CA 文件")
     parser.add_argument(
@@ -76,6 +87,10 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("fingerprint", help="读取远端 TLS 证书指纹（不发送令牌）")
+
+    pair = subparsers.add_parser("pair", help="首次配对：在远端 Agent 控制台确认配对码后保存本机凭据")
+    pair.add_argument("--device-name", default=None, help="显示在远端 Agent 的设备名称")
+    pair.add_argument("--pair-code", default=None, help="可选：自定义配对码（XXXX-XXXX）")
 
     subparsers.add_parser("ping", help="检查 Agent 是否在线")
 
@@ -192,11 +207,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(value)
         return 0
 
+    store = CredentialStore(getattr(args, "credential_file", None))
+
+    if command == "pair":
+        pair_code = getattr(args, "pair_code", None) or generate_pair_code()
+        device_name = getattr(args, "device_name", None) or socket.gethostname()
+        print(
+            f"配对码：{pair_code}\n请在远端 Agent 控制台核对设备名称并确认相同配对码后输入 y 允许。",
+            file=sys.stderr,
+        )
+        try:
+            result = request_agent_pairing(
+                args.url,
+                device_name=device_name,
+                pair_code=pair_code,
+                ca_file=getattr(args, "ca_file", None) or None,
+                fingerprint=getattr(args, "fingerprint", None) or None,
+                timeout=float(getattr(args, "timeout", 10.0)),
+            )
+            store.save(args.url, result["token"])
+        except (ValueError, OSError, RemoteAgentError, RemoteProtocolError) as exc:
+            message = getattr(exc, "message", None) or str(exc)
+            print(f"配对失败: {message}", file=sys.stderr)
+            return 1
+        print("配对成功，已在本机安全保存凭据。后续命令无需再设置 DFMAA_AGENT_TOKEN。")
+        return 0
+
     token_env = getattr(args, "token_env", "DFMAA_AGENT_TOKEN")
-    token = os.environ.get(token_env, "")
+    token = os.environ.get(token_env, "").strip()
+    if token and len(token) < MIN_TOKEN_LEN:
+        print(f"环境变量 {token_env} 长度至少需要 {MIN_TOKEN_LEN} 个字符", file=sys.stderr)
+        return 1
+    if not token:
+        token = store.get(args.url) or ""
     if not token:
         print(
-            f"缺少环境变量 {token_env}，请先设置远端 Agent 令牌", file=sys.stderr
+            "尚未配对或本机没有保存的凭据。请先运行 `pair` 命令完成一次配对。",
+            file=sys.stderr,
         )
         return 1
 

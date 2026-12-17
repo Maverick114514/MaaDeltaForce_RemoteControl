@@ -224,7 +224,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
         dialog = self._dialog()
         env = {k: v for k, v in os.environ.items() if k != "DFMAA_AGENT_TOKEN"}
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertIn("未设置", dialog.token_status_lbl.text())
+            self.assertIn("尚未配对", dialog.token_status_lbl.text())
             dialog.edit_token.setText("short")
             dialog.apply_pending_token()
             self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
@@ -233,7 +233,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
             self.assertTrue(dialog.apply_pending_token())
             self.assertEqual(os.environ.get("DFMAA_AGENT_TOKEN"), TOKEN)
             self.assertEqual(dialog.edit_token.text(), "")
-            self.assertIn("已设置令牌", dialog.token_status_lbl.text())
+            self.assertIn("已设置旧版令牌", dialog.token_status_lbl.text())
             self.assertNotIn(TOKEN, dialog.token_status_lbl.text())
             self.assertNotIn(TOKEN, dialog.notice_lbl.text())
             self.assertEqual(self.state.saved_gui, [])
@@ -506,3 +506,75 @@ class DashboardRemoteAgentUiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemoteAgentPairingDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from gui.remote_agent_dialog import RemoteAgentDialog
+
+        self.Dialog = RemoteAgentDialog
+        self.state = FakeState()
+        self.dialogs = []
+        self.parent_widget = QWidget()
+        self.parent_widget.resize(1200, 900)
+
+    def tearDown(self):
+        for dialog in self.dialogs:
+            dialog.reject()
+            dialog.deleteLater()
+        self.parent_widget.deleteLater()
+        self.app.processEvents()
+
+    def _dialog(self):
+        dialog = self.Dialog(self.state, self.parent_widget)
+        self.dialogs.append(dialog)
+        return dialog
+
+    def test_pair_success_saves_credential_without_exposing_token(self):
+        class FakeStore:
+            saved = {}
+
+            def save(self, url, token):
+                FakeStore.saved[(url, token)] = True
+                self._last = (url, token)
+
+            def get(self, url):
+                for (stored_url, token), _ in FakeStore.saved.items():
+                    if stored_url == url:
+                        return token
+                return None
+
+        dialog = self._dialog()
+        env = {k: v for k, v in os.environ.items() if k != "DFMAA_AGENT_TOKEN"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "gui.remote_agent_dialog.CredentialStore", FakeStore
+        ):
+            dialog._on_pair_ready({"token": TOKEN, "device_name": "Agent-PC"})
+            self.assertIn(("https://agent.example:8765", TOKEN), FakeStore.saved)
+            self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
+            self.assertEqual(dialog.edit_token.text(), "")
+            self.assertIn("配对成功", dialog.notice_lbl.text())
+            self.assertIn("本机已保存", dialog.token_status_lbl.text())
+            self.assertNotIn(TOKEN, dialog.notice_lbl.text())
+            self.assertNotIn(TOKEN, dialog.token_status_lbl.text())
+
+    def test_start_without_pairing_or_env_token_asks_to_pair_first(self):
+        class EmptyStore:
+            def get(self, url):
+                return None
+
+            def save(self, url, token):
+                raise AssertionError("should not save")
+
+        dialog = self._dialog()
+        env = {k: v for k, v in os.environ.items() if k != "DFMAA_AGENT_TOKEN"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "gui.remote_agent_dialog.CredentialStore", EmptyStore
+        ):
+            dialog._on_start_clicked()
+        self.assertEqual(self.state.started, [])
+        self.assertIn("首次配对", dialog.notice_lbl.text())

@@ -673,6 +673,44 @@ class HttpServerTests(unittest.TestCase):
 
 
 class EntrypointTests(unittest.TestCase):
+    def test_main_generates_master_token_when_env_is_missing(self):
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "user_config.yaml"
+            config_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "remote_agent_host": "127.0.0.1",
+                        "remote_agent_port": 8765,
+                        "remote_agent_tls_cert": "",
+                        "remote_agent_tls_key": "",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            class FakeServer:
+                def __init__(self, config, manager, *, token=None, **kwargs):
+                    self.config = config
+                    self.port = config.port
+                    self.token = token
+                def serve_forever(self):
+                    pass
+                def shutdown(self):
+                    pass
+
+            env = {k: v for k, v in os.environ.items() if k != "DFMAA_AGENT_TOKEN"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                remote_agent_module, "RemoteAgentServer", FakeServer
+            ), redirect_stdout(io.StringIO()):
+                code = remote_agent_entry.main(
+                    ["--config", str(config_path), "--state-dir", str(Path(tmp) / "state")]
+                )
+            self.assertEqual(code, 0)
+            token_file = Path(tmp) / "state" / "agent_token.txt"
+            self.assertTrue(token_file.is_file())
+            self.assertGreaterEqual(len(token_file.read_text(encoding="utf-8").strip()), 24)
+
     def test_main_refuses_missing_or_short_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / "user_config.yaml"
@@ -687,7 +725,7 @@ class EntrypointTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            for token in (None, "", "short"):
+            for token in ("", "short"):
                 with self.subTest(token=token):
                     env = dict(os.environ)
                     if token is None:
@@ -748,7 +786,7 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
         from agent.remote_tls import certificate_fingerprint_file
 
         class FakeServer:
-            def __init__(self, config, manager, *, token):
+            def __init__(self, config, manager, *, token=None, **kwargs):
                 self.config = config
                 self.port = config.port
 
@@ -789,7 +827,7 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
         from contextlib import redirect_stdout
 
         class FakeServer:
-            def __init__(self, config, manager, *, token):
+            def __init__(self, config, manager, *, token=None, **kwargs):
                 self.config = config
                 self.port = config.port
 

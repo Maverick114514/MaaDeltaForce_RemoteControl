@@ -7,7 +7,11 @@ from typing import Any, Callable, Mapping
 
 from PySide6.QtCore import QThread, Signal
 
-from agent.remote_client import RemoteAgentError, probe_agent_fingerprint
+from agent.remote_client import (
+    RemoteAgentError,
+    probe_agent_fingerprint,
+    request_agent_pairing,
+)
 from gui.remote_task import create_remote_client
 
 
@@ -46,9 +50,11 @@ def _failure(
     raw = _redact(message, token)
     lower = raw.lower()
     if code in ("unauthorized", "http_401"):
-        text = "认证失败：DFMAA_AGENT_TOKEN 被远端拒绝，请检查令牌是否与远端 Agent 一致"
+        text = "认证失败：远端未接受本机凭据，请重新点击「首次配对」完成配对"
     elif code in ("forbidden", "http_403"):
         text = "认证失败：当前令牌无权访问远端 Agent"
+    elif code == "pairing_rejected":
+        text = "配对被拒绝：请在远端 Agent 控制台核对配对码并输入 y 允许"
     elif code == "client_config_error":
         text = f"配置错误：{raw}"
     elif code == "protocol_error":
@@ -211,3 +217,47 @@ class RemoteFingerprintWorker(QThread):
             self.failed.emit(str(exc) or exc.__class__.__name__)
             return
         self.result_ready.emit(fingerprint)
+
+
+class RemotePairWorker(QThread):
+    """首次自动配对：等待远端 Agent 控制台确认后返回新客户端令牌。"""
+
+    result_ready = Signal(object)
+    failed = Signal(str, str)
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        ca_file: str | None = None,
+        fingerprint: str | None = None,
+        device_name: str = "",
+        pair_code: str = "",
+        timeout: float = 30.0,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self._base_url = str(base_url)
+        self._ca_file = ca_file
+        self._fingerprint = fingerprint
+        self._device_name = device_name
+        self._pair_code = pair_code
+        self._timeout = float(timeout)
+
+    def run(self) -> None:
+        try:
+            result = request_agent_pairing(
+                self._base_url,
+                device_name=self._device_name,
+                pair_code=self._pair_code,
+                ca_file=self._ca_file,
+                fingerprint=self._fingerprint,
+                timeout=self._timeout,
+            )
+        except RemoteAgentError as exc:
+            self.failed.emit(exc.message, exc.code)
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc) or exc.__class__.__name__, "pairing_failed")
+            return
+        self.result_ready.emit(result)
