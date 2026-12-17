@@ -7,7 +7,7 @@ from typing import Any, Callable, Mapping
 
 from PySide6.QtCore import QThread, Signal
 
-from agent.remote_client import RemoteAgentError
+from agent.remote_client import RemoteAgentError, probe_agent_fingerprint
 from gui.remote_task import create_remote_client
 
 
@@ -53,9 +53,14 @@ def _failure(
         text = f"配置错误：{raw}"
     elif code == "protocol_error":
         text = f"远端响应异常：{raw}"
+    elif code == "tls_fingerprint_mismatch":
+        text = f"证书指纹不匹配：{raw}。请重新读取并人工核对远端证书指纹"
     elif code == "network_error":
-        if "certificate" in lower or "ssl" in lower:
-            text = f"TLS/证书校验失败：{raw}"
+        if "certificate" in lower or "ssl" in lower or "证书" in raw:
+            text = (
+                f"TLS/证书校验失败：{raw}。"
+                "如果远端使用自签证书，请先在连接设置页读取并核对证书指纹"
+            )
         elif "timed out" in lower or "timeout" in lower or "超时" in raw:
             text = f"连接超时：{raw}"
         else:
@@ -180,3 +185,29 @@ class RemoteConnectivityWorker(QThread):
                 error_code="unexpected_error",
             )
         self.result_ready.emit(result)
+
+
+class RemoteFingerprintWorker(QThread):
+    """后台读取远端 TLS 证书指纹（不发送令牌）；首次信任需由用户人工核对。"""
+
+    result_ready = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 10.0,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.base_url = str(base_url)
+        self.timeout = float(timeout)
+
+    def run(self) -> None:
+        try:
+            fingerprint = probe_agent_fingerprint(self.base_url, timeout=self.timeout)
+        except Exception as exc:  # 网络/TLS/URL 错误统一转为界面提示
+            self.failed.emit(str(exc) or exc.__class__.__name__)
+            return
+        self.result_ready.emit(fingerprint)

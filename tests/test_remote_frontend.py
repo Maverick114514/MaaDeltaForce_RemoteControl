@@ -243,7 +243,9 @@ class RemoteClientFactoryTests(unittest.TestCase):
             self.assertIs(client, instance)
             args, kwargs = cls.call_args
             self.assertEqual(args, ("https://agent.example:8765/", TOKEN))
-            self.assertEqual(kwargs, {"ca_file": "C:/certs/ca.pem"})
+            self.assertEqual(
+                kwargs, {"ca_file": "C:/certs/ca.pem", "fingerprint": None}
+            )
 
         for settings, env in (
             ({"run_mode": "local", "remote_agent_url": "https://a.test"}, {"DFMAA_AGENT_TOKEN": TOKEN}),
@@ -261,6 +263,21 @@ class RemoteClientFactoryTests(unittest.TestCase):
                 create_remote_client({"run_mode": "remote", "remote_agent_url": "https://a.test"}, env={"DFMAA_AGENT_TOKEN": TOKEN})
         self.assertNotIn(TOKEN, str(ctx.exception))
         self.assertIn("***", str(ctx.exception))
+
+    def test_create_remote_client_passes_normalized_fingerprint_setting(self):
+        fingerprint = ":".join(["AB"] * 32)
+        with mock.patch("gui.remote_task.RemoteAgentClient") as cls:
+            create_remote_client(
+                {
+                    "run_mode": "remote",
+                    "remote_agent_url": "https://agent.example:8765",
+                    "remote_agent_fingerprint": " sha256:" + fingerprint.lower() + " ",
+                    "remote_agent_ca_file": "",
+                },
+                env={"DFMAA_AGENT_TOKEN": TOKEN},
+            )
+            args, kwargs = cls.call_args
+            self.assertEqual(kwargs, {"ca_file": None, "fingerprint": fingerprint})
 
     def test_remote_status_formatting_only_covers_startup(self):
         self.assertIn("正在连接", format_remote_status("connecting"))

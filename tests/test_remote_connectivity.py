@@ -140,6 +140,21 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("TLS/证书校验失败", result.message)
 
+    def test_fingerprint_mismatch_is_explained(self):
+        client = FakePingClient(
+            error=RemoteAgentError(
+                "tls_fingerprint_mismatch",
+                "远端证书指纹不匹配：期望 AA，实际 BB",
+            )
+        )
+        result = test_remote_connection(
+            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, "tls_fingerprint_mismatch")
+        self.assertIn("证书指纹不匹配", result.message)
+        self.assertIn("重新读取并人工核对", result.message)
+
     def test_config_error_does_not_contact_network(self):
         called = []
 

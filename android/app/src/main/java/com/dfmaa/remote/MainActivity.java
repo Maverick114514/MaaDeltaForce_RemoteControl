@@ -77,8 +77,8 @@ public class MainActivity extends Activity {
     private View pendingBox;
 
     // Connection
-    private EditText editUrl, editCa, editToken;
-    private Button btnPickCa, btnGenerateToken, btnToggleToken, btnSaveConnection, btnTestConnection;
+    private EditText editUrl, editCa, editFingerprint, editToken;
+    private Button btnPickCa, btnFetchFingerprint, btnGenerateToken, btnToggleToken, btnSaveConnection, btnTestConnection;
     private TextView tvTokenState, tvConnResult;
 
     // Task
@@ -139,11 +139,13 @@ public class MainActivity extends Activity {
         final String url;
         final String token;
         final File caFile;
+        final String fingerprint;
 
-        ConnectionConfig(String url, String token, File caFile) {
+        ConnectionConfig(String url, String token, File caFile, String fingerprint) {
             this.url = url;
             this.token = token;
             this.caFile = caFile;
+            this.fingerprint = fingerprint;
         }
     }
 
@@ -188,6 +190,7 @@ public class MainActivity extends Activity {
         if (!savedCa.isEmpty() && new File(getFilesDir(), savedCa).isFile()) {
             editCa.setText(savedCa);
         }
+        editFingerprint.setText(AppStore.getFingerprint(this));
         pendingId = AppStore.getPendingStartId(this);
         pendingPayload = AppStore.getPendingStartPayload(this);
         if (pendingId == null || pendingPayload == null) {
@@ -238,8 +241,10 @@ public class MainActivity extends Activity {
 
         editUrl = findViewById(R.id.edit_url);
         editCa = findViewById(R.id.edit_ca);
+        editFingerprint = findViewById(R.id.edit_fingerprint);
         editToken = findViewById(R.id.edit_token);
         btnPickCa = findViewById(R.id.btn_pick_ca);
+        btnFetchFingerprint = findViewById(R.id.btn_fetch_fingerprint);
         btnGenerateToken = findViewById(R.id.btn_generate_token);
         btnToggleToken = findViewById(R.id.btn_toggle_token);
         btnSaveConnection = findViewById(R.id.btn_save_connection);
@@ -304,6 +309,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------- connection
     private void setupConnectionViews() {
         btnPickCa.setOnClickListener(v -> pickCaFile());
+        btnFetchFingerprint.setOnClickListener(v -> fetchFingerprint());
         btnGenerateToken.setOnClickListener(v -> generateToken());
         btnToggleToken.setOnClickListener(v -> {
             tokenVisible = !tokenVisible;
@@ -365,8 +371,26 @@ public class MainActivity extends Activity {
             setConnResult("令牌错误：" + e.display(), R.color.red);
             return null;
         }
+        String fpRaw = editFingerprint.getText().toString().trim();
+        String fingerprint = "";
+        if (!fpRaw.isEmpty()) {
+            try {
+                fingerprint = AgentApi.normalizeFingerprint(fpRaw);
+            } catch (AgentApi.ApiException e) {
+                setConnResult("证书指纹错误：" + e.display(), R.color.red);
+                return null;
+            }
+        }
         String caName = editCa.getText().toString().trim();
         File caFile = null;
+        if (!fingerprint.isEmpty() && !caName.isEmpty()) {
+            setConnResult("证书指纹与 CA 证书只能填写一种；推荐使用证书指纹。", R.color.red);
+            return null;
+        }
+        if (!fingerprint.isEmpty() && url.toLowerCase(Locale.ROOT).startsWith("http://")) {
+            setConnResult("http:// 连接不能使用证书指纹；只有 https:// 地址才能固定证书。", R.color.red);
+            return null;
+        }
         if (!caName.isEmpty()) {
             if (!AppStore.CA_FILE_NAME.equals(caName)) {
                 setConnResult("CA 证书只能通过「选择」导入 PEM 文件；清空此栏可改用系统证书。", R.color.red);
@@ -380,27 +404,41 @@ public class MainActivity extends Activity {
         }
         if (saveAndClearToken) {
             try {
-                AppStore.saveConnection(this, url, caName, typedToken.isEmpty() ? null : typedToken);
+                AppStore.saveConnection(
+                        this, url, caName, fingerprint, typedToken.isEmpty() ? null : typedToken);
             } catch (Exception e) {
                 setConnResult("保存连接失败：无法通过 Android Keystore 保护令牌。", R.color.red);
                 return null;
             }
             editUrl.setText(url);
+            editFingerprint.setText(fingerprint);
             editCa.setText(caName);
             editToken.setText("");
             updateTokenState();
             connected = false;
             updateIdleTopStatus();
         }
-        return new ConnectionConfig(url, token, caFile);
+        return new ConnectionConfig(url, token, caFile, fingerprint);
     }
 
     private ConnectionConfig savedConnectionConfig() throws AgentApi.ApiException {
         String url = AgentApi.normalizeBaseUrl(AppStore.getUrl(this));
         String token = AppStore.getToken(this);
         AgentApi.validateToken(token);
+        String fpRaw = AppStore.getFingerprint(this).trim();
+        String fingerprint = "";
+        if (!fpRaw.isEmpty()) {
+            fingerprint = AgentApi.normalizeFingerprint(fpRaw);
+        }
         String caName = AppStore.getCaName(this);
         File caFile = null;
+        if (!fingerprint.isEmpty() && !caName.isEmpty()) {
+            throw new AgentApi.ApiException(
+                    "tls_config_error", "已保存的证书指纹与 CA 证书只能保留一种，请重新保存连接", 0, false);
+        }
+        if (!fingerprint.isEmpty() && url.toLowerCase(Locale.ROOT).startsWith("http://")) {
+            throw new AgentApi.ApiException("tls_config_error", "http:// 连接不能使用证书指纹", 0, false);
+        }
         if (!caName.isEmpty()) {
             if (!AppStore.CA_FILE_NAME.equals(caName)) {
                 throw new AgentApi.ApiException("tls_config_error", "已保存的 CA 证书配置无效，请重新选择", 0, false);
@@ -410,7 +448,7 @@ public class MainActivity extends Activity {
                 throw new AgentApi.ApiException("tls_config_error", "已保存的 CA 证书文件不存在，请重新选择", 0, false);
             }
         }
-        return new ConnectionConfig(url, token, caFile);
+        return new ConnectionConfig(url, token, caFile, fingerprint);
     }
 
     private boolean isConfigured() {
@@ -428,7 +466,7 @@ public class MainActivity extends Activity {
         testInFlight = true;
         updateButtons();
         setConnResult("正在连接远端 Agent…", R.color.muted);
-        runIo(() -> AgentApi.ping(cfg.url, cfg.token, cfg.caFile), new Done<JSONObject>() {
+        runIo(() -> AgentApi.ping(cfg.url, cfg.token, cfg.caFile, cfg.fingerprint), new Done<JSONObject>() {
             @Override
             public void ok(JSONObject result) {
                 testInFlight = false;
@@ -450,6 +488,69 @@ public class MainActivity extends Activity {
                 updateButtons();
             }
         });
+    }
+
+    private void fetchFingerprint() {
+        String url;
+        try {
+            url = AgentApi.normalizeBaseUrl(editUrl.getText().toString());
+        } catch (AgentApi.ApiException e) {
+            setConnResult("连接配置错误：" + e.display(), R.color.red);
+            return;
+        }
+        if (!url.toLowerCase(Locale.ROOT).startsWith("https://")) {
+            setConnResult("只有 https:// 地址才能读取证书指纹；回环 http 连接不需要证书指纹。", R.color.red);
+            return;
+        }
+        btnFetchFingerprint.setEnabled(false);
+        setConnResult("正在读取远端证书指纹（不会发送令牌）…", R.color.muted);
+        runIo(() -> AgentApi.probeFingerprint(url, 10000), new Done<String>() {
+            @Override
+            public void ok(String rawFingerprint) {
+                String fingerprint;
+                try {
+                    fingerprint = AgentApi.normalizeFingerprint(rawFingerprint);
+                } catch (AgentApi.ApiException e) {
+                    btnFetchFingerprint.setEnabled(true);
+                    setConnResult("读取证书指纹失败：" + e.display(), R.color.red);
+                    return;
+                }
+                showFingerprintConfirm(url, fingerprint);
+            }
+
+            @Override
+            public void fail(AgentApi.ApiException error) {
+                btnFetchFingerprint.setEnabled(true);
+                setConnResult("读取证书指纹失败：" + error.display(), R.color.red);
+            }
+        });
+    }
+
+    private void showFingerprintConfirm(String url, String fingerprint) {
+        new AlertDialog.Builder(this)
+                .setTitle("确认远端证书指纹")
+                .setMessage("请与远端 Agent 启动终端打印的「TLS 证书指纹（SHA-256）」逐段核对：\n\n"
+                        + fingerprint + "\n\n目标：" + url
+                        + "\n\n只有完全一致时才点击「信任并填入」。")
+                .setPositiveButton("信任并填入", (dialog, which) -> {
+                    btnFetchFingerprint.setEnabled(true);
+                    editFingerprint.setText(fingerprint);
+                    boolean clearedCa = !editCa.getText().toString().trim().isEmpty();
+                    if (clearedCa) {
+                        editCa.setText("");
+                    }
+                    setConnResult("已填入证书指纹" + (clearedCa ? "并清空 CA 栏（二选一）" : "")
+                            + "；请点击「保存连接」生效。", R.color.green);
+                })
+                .setNegativeButton("取消", (dialog, which) -> {
+                    btnFetchFingerprint.setEnabled(true);
+                    setConnResult("已取消信任该证书指纹，未修改当前设置。", R.color.muted);
+                })
+                .setOnCancelListener(dialog -> {
+                    btnFetchFingerprint.setEnabled(true);
+                    setConnResult("已取消信任该证书指纹，未修改当前设置。", R.color.muted);
+                })
+                .show();
     }
 
     private void pickCaFile() {
@@ -490,7 +591,8 @@ public class MainActivity extends Activity {
             @Override
             public void ok(String caName) {
                 editCa.setText(caName);
-                setConnResult("已导入 CA 证书，保存连接或启动任务后生效。", R.color.green);
+                editFingerprint.setText("");
+                setConnResult("已导入 CA 证书并清空证书指纹（二选一），保存连接或启动任务后生效。", R.color.green);
             }
 
             @Override
@@ -849,7 +951,7 @@ public class MainActivity extends Activity {
         updateButtons();
         runIo(() -> {
             JSONObject payload = new JSONObject(payloadJson);
-            return AgentApi.startJob(cfg.url, cfg.token, cfg.caFile, payload, requestId);
+            return AgentApi.startJob(cfg.url, cfg.token, cfg.caFile, cfg.fingerprint, payload, requestId);
         }, new Done<JSONObject>() {
             @Override
             public void ok(JSONObject result) {
@@ -948,7 +1050,7 @@ public class MainActivity extends Activity {
         stopInFlight = true;
         updateButtons();
         tvRemoteDetail.setText("正在请求远端停止任务…");
-        runIo(() -> AgentApi.stopJob(cfg.url, cfg.token, cfg.caFile), new Done<JSONObject>() {
+        runIo(() -> AgentApi.stopJob(cfg.url, cfg.token, cfg.caFile, cfg.fingerprint), new Done<JSONObject>() {
             @Override
             public void ok(JSONObject result) {
                 stopInFlight = false;
@@ -1005,7 +1107,7 @@ public class MainActivity extends Activity {
         if (userInitiated) {
             tvRemoteDetail.setText("正在刷新远端状态…");
         }
-        runIo(() -> AgentApi.getStatus(cfg.url, cfg.token, cfg.caFile), new Done<JSONObject>() {
+        runIo(() -> AgentApi.getStatus(cfg.url, cfg.token, cfg.caFile, cfg.fingerprint), new Done<JSONObject>() {
             @Override
             public void ok(JSONObject result) {
                 statusInFlight = false;
@@ -1204,7 +1306,7 @@ public class MainActivity extends Activity {
         }
         logsInFlight = true;
         updateButtons();
-        runIo(() -> AgentApi.getLogs(cfg.url, cfg.token, cfg.caFile, requestTail, sinceSeq),
+        runIo(() -> AgentApi.getLogs(cfg.url, cfg.token, cfg.caFile, cfg.fingerprint, requestTail, sinceSeq),
                 new Done<JSONObject>() {
                     @Override
                     public void ok(JSONObject result) {

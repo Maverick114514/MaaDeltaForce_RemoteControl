@@ -332,10 +332,11 @@ class FakeClient:
     start_error = None
     logs_result = None
 
-    def __init__(self, base_url, token, *, ca_file=None, timeout=10.0):
+    def __init__(self, base_url, token, *, ca_file=None, fingerprint=None, timeout=10.0):
         self.base_url = base_url
         self.token = token
         self.ca_file = ca_file
+        self.fingerprint = fingerprint
         self.timeout = timeout
         self.calls = []
         FakeClient.instances.append(self)
@@ -582,6 +583,48 @@ class RemoteCtlTests(unittest.TestCase):
         self.assertEqual(out, "hello\n世界\n")
         self.assertNotIn('"seq"', out)
         self.assertEqual(FakeClient.instances[0].calls[0], ("get_logs", 5, None))
+
+    def test_cli_passes_fingerprint_to_client(self):
+        fingerprint = ":".join(["AB"] * 32)
+        code, out, err = self._run(
+            [
+                "--url",
+                "https://agent.example:8765",
+                "--fingerprint",
+                "sha256:" + fingerprint.lower(),
+                "ping",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            FakeClient.instances[0].fingerprint, "sha256:" + fingerprint.lower()
+        )
+
+    def test_cli_fingerprint_reads_without_token_or_client(self):
+        fingerprint = ":".join(["AB"] * 32)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(
+            remote_ctl, "probe_agent_fingerprint", return_value=fingerprint
+        ) as probe, mock.patch.object(
+            remote_ctl,
+            "RemoteAgentClient",
+            side_effect=AssertionError("fingerprint 子命令不应创建带令牌客户端"),
+        ), mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(
+            stdout
+        ), redirect_stderr(stderr):
+            code = remote_ctl.main(
+                [
+                    "--url",
+                    "https://agent.example:8765",
+                    "--timeout",
+                    "3",
+                    "fingerprint",
+                ]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(stdout.getvalue().strip(), fingerprint)
+        probe.assert_called_once_with("https://agent.example:8765", timeout=3.0)
 
 
 if __name__ == "__main__":

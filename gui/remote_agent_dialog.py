@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -39,7 +40,12 @@ from qfluentwidgets import (
 
 from agent.remote_client import RemoteAgentClient
 from agent.remote_protocol import DEFAULT_TASK_CONFIG, validate_task_config
-from gui.remote_connectivity import RemoteConnectivityResult, RemoteConnectivityWorker
+from agent.remote_tls import normalize_fingerprint
+from gui.remote_connectivity import (
+    RemoteConnectivityResult,
+    RemoteConnectivityWorker,
+    RemoteFingerprintWorker,
+)
 from gui.theme import ACCENT_COLOR, badge_stylesheet, surface_palette
 
 DEPT_TITLES = {
@@ -65,7 +71,7 @@ ENV_LABELS = ["prod（生产后台）", "dev（调试 CDP 9229）"]
 LEVEL_VALUES = ["all", "1", "2", "3"]
 LEVEL_LABELS = ["全部", "档位 1", "档位 2", "档位 3"]
 NAV_ITEMS = [
-    ("连接设置", "地址 · 证书 · 令牌"),
+    ("连接设置", "地址 · 证书 · 指纹 · 令牌"),
     ("任务选项", "类型 · 规划 · 环境 · 档位"),
     ("自动化", "退游 · 保活 · 通知"),
     ("制造队列", "技术 · 工作台 · 医疗 · 防具"),
@@ -167,6 +173,7 @@ class RemoteAgentDialog(QDialog):
         self._dark = isDarkTheme()
         self._palette = surface_palette()
         self._test_worker: RemoteConnectivityWorker | None = None
+        self._fingerprint_worker: RemoteFingerprintWorker | None = None
         self._closing = False
         self._rendered_receipts_text = ""
         self._connection_dirty = False
@@ -427,7 +434,7 @@ class RemoteAgentDialog(QDialog):
         form.addWidget(
             self._page_header(
                 "连接与认证",
-                "填写远端 Agent 的访问地址、自签名证书与访问令牌。保存连接设置不会启动任务。",
+                "填写远端 Agent 的地址、证书指纹（推荐）与访问令牌。首次连接先读取指纹并人工核对；保存连接设置不会启动任务。",
                 content,
             )
         )
@@ -444,8 +451,33 @@ class RemoteAgentDialog(QDialog):
             )
         )
 
+        self.edit_fingerprint = LineEdit(content)
+        self.edit_fingerprint.setPlaceholderText(
+            "可选：远端证书 SHA-256 指纹（如 AA:BB:CC:…）；首次连接推荐"
+        )
+        self.edit_fingerprint.setMinimumWidth(250)
+        self.btn_fetch_fingerprint = PushButton(FluentIcon.SYNC, "读取指纹", content)
+        self.btn_fetch_fingerprint.setToolTip(
+            "与远端完成 TLS 握手读取证书 SHA-256 指纹（不发送令牌），核对后填入"
+        )
+        self.btn_fetch_fingerprint.clicked.connect(self._fetch_fingerprint)
+        fp_row = QWidget(content)
+        fp_layout = QHBoxLayout(fp_row)
+        fp_layout.setContentsMargins(0, 0, 0, 0)
+        fp_layout.setSpacing(6)
+        fp_layout.addWidget(self.edit_fingerprint, 1)
+        fp_layout.addWidget(self.btn_fetch_fingerprint)
+        form.addWidget(
+            self._row(
+                "证书指纹（推荐）",
+                "读取后与远端 Agent 启动终端打印的「TLS 证书指纹（SHA-256）」逐段核对并信任；之后每次连接都会固定校验该证书。",
+                fp_row,
+                content,
+            )
+        )
+
         self.edit_ca = LineEdit(content)
-        self.edit_ca.setPlaceholderText("可选：自签名证书的 CA PEM 文件路径")
+        self.edit_ca.setPlaceholderText("可选高级项：自签名证书的 CA PEM 文件路径")
         self.edit_ca.setMinimumWidth(250)
         self.btn_browse_ca = PushButton(FluentIcon.FOLDER, "浏览", content)
         self.btn_browse_ca.clicked.connect(self._browse_ca)
@@ -456,7 +488,12 @@ class RemoteAgentDialog(QDialog):
         ca_layout.addWidget(self.edit_ca, 1)
         ca_layout.addWidget(self.btn_browse_ca)
         form.addWidget(
-            self._row("根证书（可选）", "访问使用自签名证书的 HTTPS Agent 时填写。", ca_row, content)
+            self._row(
+                "根证书（可选，高级）",
+                "与证书指纹二选一；已有可信 CA 时才需要使用。",
+                ca_row,
+                content,
+            )
         )
 
         token_box = QWidget(content)
@@ -628,7 +665,7 @@ class RemoteAgentDialog(QDialog):
         self.conn_save_state_lbl = CaptionLabel("", bar)
         self.btn_save_connection = PrimaryPushButton(FluentIcon.SAVE, "保存连接设置", bar)
         self.btn_test = PushButton(FluentIcon.CONNECT, "测试连通性", bar)
-        self.btn_save_connection.setToolTip("保存 URL 与 CA 到本机，并切换到远端模式；不会启动任务")
+        self.btn_save_connection.setToolTip("保存 URL、证书指纹/CA 到本机，并切换到远端模式；不会启动任务")
         self.btn_save_connection.clicked.connect(self._on_save_connection_clicked)
         self.btn_test.clicked.connect(self._test_connection)
         row.addWidget(self.conn_save_state_lbl, 1)
@@ -828,6 +865,9 @@ class RemoteAgentDialog(QDialog):
         ucfg = self.state.get_user_config() or {}
 
         self.edit_url.setText(str(settings.get("remote_agent_url", "") or ""))
+        self.edit_fingerprint.setText(
+            str(settings.get("remote_agent_fingerprint", "") or "")
+        )
         self.edit_ca.setText(str(settings.get("remote_agent_ca_file", "") or ""))
 
         plan_mode = str(settings.get("plan_mode", "profit"))
@@ -863,7 +903,7 @@ class RemoteAgentDialog(QDialog):
             edit.setPlainText(format_queue_text(raw(dep)))
 
     def _connect_signals(self) -> None:
-        for edit in (self.edit_url, self.edit_ca, self.edit_token):
+        for edit in (self.edit_url, self.edit_fingerprint, self.edit_ca, self.edit_token):
             edit.textChanged.connect(self._mark_connection_dirty)
 
         for combo in (self.combo_task, self.combo_plan, self.combo_env, self.combo_level):
@@ -937,27 +977,150 @@ class RemoteAgentDialog(QDialog):
         )
         if path:
             self.edit_ca.setText(path)
+            if self.edit_fingerprint.text().strip():
+                self.edit_fingerprint.clear()
 
-    # ---------- 连接设置保存 / 测试 ----------
-
-    def _validated_connection_fields(self) -> tuple[str, str]:
+    def _fetch_fingerprint(self) -> None:
+        if self._fingerprint_worker is not None and self._fingerprint_worker.isRunning():
+            return
         url = self.edit_url.text().strip()
-        ca = self.edit_ca.text().strip()
         if not url:
-            raise ValueError("请填写远端 Agent URL")
-        # 复用客户端的 URL 校验（scheme、主机、回环 HTTP 限制、查询参数等）；
-        # 这里不加载 CA 文件，文件有效性由连通性测试/启动阶段校验并显示错误。
+            self._set_notice("请先填写远端 Agent URL，再读取证书指纹。", True)
+            return
         try:
             RemoteAgentClient(url, VALIDATION_TOKEN)
         except ValueError as exc:
-            raise ValueError(str(exc)) from None
-        return url, ca
+            self._set_notice(str(exc), True)
+            return
+        if url.lower().startswith("http://"):
+            self._set_notice(
+                "回环 HTTP 连接不启用证书指纹；只有 https:// 地址才需要读取证书指纹。",
+                True,
+            )
+            return
+        worker = RemoteFingerprintWorker(url, timeout=10.0, parent=self)
+        self._fingerprint_worker = worker
+        worker.result_ready.connect(self._on_fingerprint_ready)
+        worker.failed.connect(self._on_fingerprint_failed)
+        worker.finished.connect(self._on_fingerprint_finished)
+        self.btn_fetch_fingerprint.setEnabled(False)
+        self.btn_fetch_fingerprint.setText("读取中…")
+        self._set_notice("正在读取远端证书指纹（不会发送令牌）…")
+        worker.start()
 
-    def _connection_updates(self, url: str, ca: str) -> dict[str, Any]:
+    def _confirm_fingerprint(self, url: str, fingerprint: str) -> bool:
+        settings = getattr(self.state, "gui_settings", {}) or {}
+        saved = str(settings.get("remote_agent_fingerprint", "") or "").strip()
+        changed_note = ""
+        if saved:
+            try:
+                if normalize_fingerprint(saved) != fingerprint:
+                    changed_note = "\n\n注意：本机已保存的证书指纹与此不同。"
+            except ValueError:
+                changed_note = "\n\n注意：本机原来保存的证书指纹格式无效。"
+        box = QMessageBox(self)
+        box.setWindowTitle("确认远端证书指纹")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(
+            "请与远端 Agent 启动终端打印的「TLS 证书指纹（SHA-256）」逐段核对：\n\n"
+            f"{fingerprint}\n\n目标：{url}{changed_note}\n\n"
+            "只有完全一致时才点击「信任并填入」。"
+        )
+        trust_button = box.addButton("信任并填入", QMessageBox.ButtonRole.AcceptRole)
+        cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_button)
+        box.setEscapeButton(cancel_button)
+        box.exec()
+        return box.clickedButton() is trust_button
+
+    def _on_fingerprint_ready(self, fingerprint: str) -> None:
+        if self._closing:
+            return
+        try:
+            normalized = normalize_fingerprint(fingerprint)
+        except ValueError as exc:
+            self._set_notice(str(exc), True)
+            return
+        url = self.edit_url.text().strip()
+        if not self._confirm_fingerprint(url, normalized):
+            self._set_notice("已取消信任该证书指纹，未修改当前设置。", warning=True)
+            return
+        cleared_ca = bool(self.edit_ca.text().strip())
+        self.edit_fingerprint.setText(normalized)
+        if cleared_ca:
+            self.edit_ca.clear()
+        suffix = "（已清空根证书，二选一）" if cleared_ca else ""
+        self._set_notice(
+            f"已填入并固定远端证书指纹{suffix}；请点击「保存连接设置」保存。",
+            success=True,
+        )
+
+    def _on_fingerprint_failed(self, message: str) -> None:
+        if self._closing:
+            return
+        self._set_notice(f"读取远端证书指纹失败：{message}", True)
+
+    def _on_fingerprint_finished(self) -> None:
+        self._fingerprint_worker = None
+        if not self._closing:
+            self.btn_fetch_fingerprint.setEnabled(True)
+            self.btn_fetch_fingerprint.setText("读取指纹")
+
+    def _shutdown_fingerprint_worker(self) -> None:
+        worker = self._fingerprint_worker
+        self._fingerprint_worker = None
+        if worker is None:
+            return
+        for signal_name, slot in (
+            ("result_ready", self._on_fingerprint_ready),
+            ("failed", self._on_fingerprint_failed),
+            ("finished", self._on_fingerprint_finished),
+        ):
+            sig = getattr(worker, signal_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        try:
+            if worker.isRunning():
+                worker.wait()
+        except RuntimeError:
+            pass
+
+    # ---------- 连接设置保存 / 测试 ----------
+
+    def _validated_connection_fields(self) -> tuple[str, str, str]:
+        url = self.edit_url.text().strip()
+        ca = self.edit_ca.text().strip()
+        fp_raw = self.edit_fingerprint.text().strip()
+        if not url:
+            raise ValueError("请填写远端 Agent URL")
+        if fp_raw:
+            try:
+                fp = normalize_fingerprint(fp_raw)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from None
+        else:
+            fp = ""
+        if ca and fp:
+            raise ValueError(
+                "证书指纹与根证书只能填写一种；请清空其中一个（推荐使用证书指纹）。"
+            )
+        # 复用客户端的 URL/证书指纹校验（scheme、主机、回环 HTTP 限制等）；
+        # 这里不加载 CA 文件，文件有效性由连通性测试/启动阶段校验并显示错误。
+        try:
+            RemoteAgentClient(url, VALIDATION_TOKEN, fingerprint=fp or None)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        return url, ca, fp
+
+    def _connection_updates(self, url: str, ca: str, fp: str) -> dict[str, Any]:
         return {
             "run_mode": "remote",
             "remote_agent_url": url,
             "remote_agent_ca_file": ca,
+            "remote_agent_fingerprint": fp,
         }
 
     def _task_updates(self) -> dict[str, Any]:
@@ -982,8 +1145,10 @@ class RemoteAgentDialog(QDialog):
         self._update_save_state_labels()
 
     def _save_connection_fields(self) -> dict[str, Any]:
-        url, ca = self._validated_connection_fields()
-        updates = self._connection_updates(url, ca)
+        url, ca, fp = self._validated_connection_fields()
+        if self.edit_fingerprint.text().strip() != fp:
+            self.edit_fingerprint.setText(fp)
+        updates = self._connection_updates(url, ca, fp)
         self.state.save_gui_settings(updates)
         self._mark_connection_saved()
         return updates
@@ -992,7 +1157,7 @@ class RemoteAgentDialog(QDialog):
         self.save_connection_settings()
 
     def save_connection_settings(self) -> bool:
-        """校验并保存 URL/CA 到本机，切换到远端模式；令牌只应用到当前进程。"""
+        """校验并保存 URL/证书指纹/CA 到本机，切换到远端模式；令牌只应用到当前进程。"""
         if not self.apply_pending_token():
             return False
         try:
@@ -1004,12 +1169,20 @@ class RemoteAgentDialog(QDialog):
             self._set_notice(f"保存连接设置失败：{exc}", True)
             return False
 
+        url = str(updates.get("remote_agent_url") or "")
         ca = str(updates.get("remote_agent_ca_file") or "")
+        fp = str(updates.get("remote_agent_fingerprint") or "")
         missing_ca = bool(ca and not Path(ca).is_file())
         token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip()
         if missing_ca:
             self._set_notice(
                 f"连接设置已保存，但根证书文件不存在：{ca}。连通性测试与启动可能失败。",
+                warning=True,
+            )
+        elif url.lower().startswith("https://") and not fp and not ca:
+            self._set_notice(
+                "连接设置已保存到本机。尚未固定证书指纹：当前使用系统 CA 校验；"
+                "若远端为自签证书，请先点击「读取指纹」核对并保存。",
                 warning=True,
             )
         elif not token:
@@ -1163,7 +1336,7 @@ class RemoteAgentDialog(QDialog):
         if not self.apply_pending_token():
             return
         try:
-            url, ca = self._validated_connection_fields()
+            url, ca, fp = self._validated_connection_fields()
         except ValueError as exc:
             self._set_notice(str(exc), True)
             return
@@ -1171,7 +1344,7 @@ class RemoteAgentDialog(QDialog):
         if task_config is None:
             return
         gui_updates = {
-            **self._connection_updates(url, ca),
+            **self._connection_updates(url, ca, fp),
             **self._task_updates(),
         }
         try:
@@ -1212,9 +1385,11 @@ class RemoteAgentDialog(QDialog):
     def reject(self) -> None:
         self._closing = True
         self._shutdown_test_worker()
+        self._shutdown_fingerprint_worker()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
         self._shutdown_test_worker()
+        self._shutdown_fingerprint_worker()
         super().closeEvent(event)

@@ -5,6 +5,7 @@ PyYAML>=6.0.2
 ruamel.yaml>=0.18.6
 rapidfuzz>=3.9.0
 websocket-client>=1.8.0
+cryptography>=42.0.0
 Pillow>=10.4.0
 PySide6-Fluent-Widgets>=1.10.0
 pywin32>=306

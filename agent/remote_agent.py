@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from agent.remote_tls import certificate_fingerprint_file, ensure_agent_identity
 from agent.remote_protocol import (
     MAX_BODY_BYTES,
     PROTOCOL_VERSION,
@@ -974,13 +975,32 @@ def main(argv: list[str] | None = None) -> int:
     if len(token) < 24:
         print("未设置 DFMAA_AGENT_TOKEN 或令牌长度不足 24 个字符", file=sys.stderr)
         return 1
+    if bool(tls_cert) != bool(tls_key):
+        print("远端 Agent TLS 证书和私钥必须同时配置", file=sys.stderr)
+        return 1
+    state_dir = Path(args.state_dir).expanduser().resolve()
+    if not tls_cert and not tls_key:
+        try:
+            identity = ensure_agent_identity(state_dir, host)
+        except (OSError, ValueError) as exc:
+            print(f"无法准备远端 Agent TLS 身份：{exc}", file=sys.stderr)
+            return 1
+        tls_cert = str(identity.cert_path)
+        tls_key = str(identity.key_path)
+        tls_fingerprint = identity.fingerprint
+    else:
+        try:
+            tls_fingerprint = certificate_fingerprint_file(tls_cert)
+        except (OSError, ValueError) as exc:
+            print(f"无法读取远端 Agent TLS 证书：{exc}", file=sys.stderr)
+            return 1
     config = RemoteAgentConfig(
         host=host, port=port, tls_cert=tls_cert, tls_key=tls_key
     )
     project_root = Path(__file__).resolve().parent.parent
     manager = JobManager(
         project_root,
-        state_dir=Path(args.state_dir).expanduser().resolve(),
+        state_dir=state_dir,
         user_config_path=config_path,
     )
     manager.recover()
@@ -990,7 +1010,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"无法启动远端 Agent：{exc}", file=sys.stderr)
         return 1
     print(f"远端 Agent 监听 {config.host}:{server.port}")
-    print(f"状态目录：{Path(args.state_dir).expanduser().resolve()}")
+    print(f"状态目录：{state_dir}")
+    print(f"TLS 证书指纹（SHA-256）：{tls_fingerprint}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -211,11 +211,12 @@ export DFMAA_AGENT_TOKEN='请替换为至少24字符的随机令牌'
 ```yaml
 remote_agent_host: "127.0.0.1"   # 默认只监听回环地址
 remote_agent_port: 8765
-remote_agent_tls_cert: ""        # 非回环监听必须同时配置证书与私钥
-remote_agent_tls_key: ""
+remote_agent_tls_cert: ""        # 留空：首次启动自动生成自签证书并启用 HTTPS
+remote_agent_tls_key: ""         # 自定义证书：证书与私钥必须同时填写
 ```
 
-- 非回环监听必须同时配置 `remote_agent_tls_cert` 与 `remote_agent_tls_key`，否则拒绝启动；**没有加密隧道时不要把 Agent 端口直接暴露到公网**。推荐保持回环监听，用 SSH 隧道或 Tailscale 等提供加密入口：
+- 默认无需手动准备证书：证书/私钥留空时，Agent 会在状态目录的 `identity/` 下首次生成 RSA-2048 自签证书 `agent.crt` / `agent.key`，以后复用同一张证书。启动日志会打印 `TLS 证书指纹（SHA-256）：...`，客户端首次连接时核对并固定这个指纹即可（类似 SSH 的首次信任）。想使用自定义证书时同时填写 `remote_agent_tls_cert` 与 `remote_agent_tls_key`，只需填一个会拒绝启动。
+- 证书和私钥只存在远端本机；请备份状态目录中的 `identity/`，删除后重新生成会改变指纹，所有客户端都需要重新核对。**没有加密隧道时不要把 Agent 端口直接暴露到公网**；也可以保持回环监听，用 SSH 隧道或 Tailscale 等提供加密入口：
 
 ```bash
 # SSH 本地端口转发：在本机执行，之后本地访问 http://127.0.0.1:8765
@@ -231,7 +232,14 @@ ssh -N -L 8765:127.0.0.1:8765 user@remote-host
 ```powershell
 $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 
-# 检查连通性
+# 读取 Agent 证书指纹（无需令牌，也不会发送令牌）
+.\.venv\Scripts\python.exe remote_ctl.py --url https://127.0.0.1:8765 fingerprint
+
+# 核对后固定指纹连接（也支持 sha256: 前缀，或 64 位无分隔十六进制）
+.\.venv\Scripts\python.exe remote_ctl.py --url https://127.0.0.1:8765 `
+    --fingerprint "AB:CD:..." ping
+
+# 检查连通性（使用系统 CA 或 --ca-file 时）
 .\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 ping
 
 # 下发任务（默认读取仓库根目录 user_config.yaml，可用 --config 指定）
@@ -245,7 +253,7 @@ $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 .\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 stop
 ```
 
-- 其他常用参数：`--token-env` 指定保存令牌的环境变量名（默认 `DFMAA_AGENT_TOKEN`）；`--ca-file` 指定自签名证书的 CA 文件；`--timeout` 请求超时秒数（默认 10）。`start` 还接受 `--no-auto-exit`、`--no-auto-launch`、`--dry-run`、`--profit` 等白名单开关，完整列表见 `remote_ctl.py --help`。
+- 其他常用参数：`--token-env` 指定保存令牌的环境变量名（默认 `DFMAA_AGENT_TOKEN`）；`--fingerprint` 固定 Agent 证书 SHA-256 指纹（推荐，首次信任用 `fingerprint` 子命令读取并与 Agent 启动日志核对）；`--ca-file` 指定自签名证书的 CA 文件（高级，与 `--fingerprint` 二选一）；`--timeout` 请求超时秒数（默认 10）。`fingerprint` 子命令只做不发送任何 HTTP 数据/令牌的 TLS 握手来读取证书指纹，失败返回非 0。`start` 还接受 `--no-auto-exit`、`--no-auto-launch`、`--dry-run`、`--profit` 等白名单开关，完整列表见 `remote_ctl.py --help`。
 - **幂等重试**：`start` 会在发送前把最终 `request_id` 输出到 stderr。网络超时等不确定失败时，使用同一编号重试不会重复启动任务：
 
 ```powershell
@@ -284,13 +292,13 @@ notify_webhook_url:
 
 在仪表盘「特勤处自动化控制台」点击 **远端 agent** 按钮，可打开重新设计的「远端 Agent 控制台」弹窗。弹窗采用左侧分区导航（连接设置 / 任务选项 / 自动化 / 制造队列），底部固定显示执行回执与「启动远端任务」「关闭」按钮。各区域功能如下：
 
-- **连接设置**：填写 Agent URL、CA 文件（可选）和令牌。「测试连通性」发送 `ping` 并显示设备名、忙闲、耗时或具体错误；「保存连接设置」校验 URL（非回环地址必须使用 HTTPS）并把运行方式、URL、CA 保存到本机，**不会启动任务**。每个分区会显示「有未保存的修改」或「已保存到本机」。
+- **连接设置**：填写 Agent URL、证书指纹（推荐）、根证书 CA 文件（可选高级项）和令牌。首次连接自签 Agent 时点击「读取指纹」，程序通过不发送令牌的 TLS 握手读取证书 SHA-256 指纹，弹出核对框（显示 URL、读取到的指纹以及是否与已保存指纹不同）；点「信任并填入」后点「保存连接设置」固定该指纹。选择 CA 文件会清空指纹，证书指纹与根证书只能二选一。「测试连通性」发送 `ping` 并显示设备名、忙闲、耗时或具体错误；「保存连接设置」校验 URL（非回环地址必须使用 HTTPS）并把运行方式、URL、证书指纹或 CA 保存到本机，**不会启动任务**。每个分区会显示「有未保存的修改」或「已保存到本机」。
 - **任务选项**：选择任务类型（无人值守循环 / 单次收菜制造 / Dry-Run / 自动进入特勤处）、规划模式（联机最高时薪 / 静态队列）、运行环境（prod / dev）与收益档位。任务类型会保存为 `remote_task_kind`（0 循环、1 单次、2 Dry-Run、3 进入特勤处）。
 - **自动化与制造队列**：修改等待时自动退游、退游阈值、唤醒提前量、保活间隔、满仓复检间隔、Webhook，以及四个制造队列。
 - **保存任务设置**：只校验并保存任务选项、自动化参数与四个制造队列（共 10 项任务配置），**不会向远端下发任务**。任务类型、规划模式、环境、档位也会一并保存到本机。
 - **启动远端任务**：会先应用令牌、保存当前连接设置与任务设置，再向远端下发；启动期间按钮禁用，底部「执行回执」固定显示最近 100 条启动回执。
 
-令牌只应用到当前进程环境变量，不写入磁盘或日志；输入框旁的「随机生成」会生成 43 位 URL 安全随机令牌并填入，需在远端 Agent 机器上设置同一个 `DFMAA_AGENT_TOKEN`。也可在 GUI 设置页的「远端 Agent」分组中修改运行方式、URL 与 CA。启动 GUI 的同一终端需先设置 `DFMAA_AGENT_TOKEN`：
+令牌只应用到当前进程环境变量，不写入磁盘或日志；输入框旁的「随机生成」会生成 43 位 URL 安全随机令牌并填入，需在远端 Agent 机器上设置同一个 `DFMAA_AGENT_TOKEN`。也可在 GUI 设置页的「远端 Agent」分组中修改运行方式、URL、证书指纹与 CA（设置页同样可用「读取并核对」完成首次指纹确认）。启动 GUI 的同一终端需先设置 `DFMAA_AGENT_TOKEN`：
 
 ```powershell
 $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
@@ -301,13 +309,15 @@ $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 - GUI 不显示远端日志、任务进度或最终结果，也不持续轮询。确认成功开始后本机恢复空闲；需要查看日志/状态或停止任务，请使用 `remote_ctl.py --url ... logs`、`status`、`stop`（`remote_ctl.py ... start` 启动时也会返回 `job_id`）。若远端仍在运行，GUI 再次启动会收到远端的“忙碌”错误。Agent 的 `get_status` 响应新增 `started` 布尔值（`job.started` 同步），供脚本判断真实启动。
 - 在远端模式下点击“测试连通性”仍会向 `/v1/commands` 发送 `ping`，显示设备名、忙闲、耗时或具体错误，不会启动任务。
 - 弹窗底部的「执行回执」与主页面的「远端执行结果」卡片显示最近 100 条启动回执（带时间戳）：包括启动成功、启动失败错误，以及取消等待、超时等提示。结果卡片始终显示在首页；全局停止任务后，已发出的启动请求仍可能继续，需用 `remote_ctl.py stop` 处理。
-- 弹窗顶部显示连接状态徽标（尚未测试 / 测试中… / 已连接 / 连接失败）和当前分区的结果提示；修改 URL、CA、令牌等连接字段后徽标会回到「尚未测试」。若修改后未点击「保存连接设置」「保存任务设置」「测试连通性」或「启动远端任务」就关闭弹窗，修改不会写入本机。
+- 弹窗顶部显示连接状态徽标（尚未测试 / 测试中… / 已连接 / 连接失败）和当前分区的结果提示；修改 URL、证书指纹、CA、令牌等连接字段后徽标会回到「尚未测试」。若修改后未点击「保存连接设置」「保存任务设置」「测试连通性」或「启动远端任务」就关闭弹窗，修改不会写入本机。
+- 固定证书指纹后，客户端只信任该指纹对应的证书，不依赖系统 CA 或域名匹配；远端更换证书（例如删除并重新生成 `identity/`）后连接会报「远端证书指纹不匹配」并停止，需要重新读取、与 Agent 日志核对并保存新指纹。指纹保存在本机 `gui_settings.json` 的 `remote_agent_fingerprint`，不写入日志。
 - 等待启动确认期间点击停止或关闭 GUI，只会取消本机的等待并结束界面上的运行指示，**不会撤回已发出的启动请求**；远端任务可能随后成功开始或报错。远端成功回执之后，关闭 GUI 也不影响远端任务。
 - 认证失败、协议错误或远端明确返回失败时显示“远端启动失败：…”，并恢复界面空闲。启动等待默认 300 秒超时，超时同样按启动失败显示；远端可能仍在启动，需用 `remote_ctl.py status/logs` 确认。
 - 远端模式不使用本机的 `controller`、`cdp_port` 与屏幕预览，也不读取或回传远端收益/工作台文件；仪表盘不显示本机截图预览，并禁用本机云游戏外壳、退出云游戏与刷新本机截图按钮。切回“本地 / 云游戏”后恢复原有本机流程。
 ### 5. 安全与边界
 
-- 没有加密隧道时不要把 `remote_agent_port` 暴露到公网；非回环监听必须启用 TLS。客户端拒绝非回环明文 HTTP。
+- 不要在没有加密隧道的情况下把 `remote_agent_port` 暴露到公网；Agent 默认启用自动生成自签证书的 HTTPS。客户端拒绝非回环明文 HTTP。
+- 推荐客户端固定 Agent 证书指纹（首次使用需人工与 Agent 启动日志核对；只信任该指纹，不依赖 CA/域名）；`--ca-file` 与 `--fingerprint` 二选一。证书指纹读取（`fingerprint` 子命令 / GUI「读取指纹」/ Android「读取并核对」）只做 TLS 握手，不发送令牌或任何请求体。私钥只留在远端状态目录，不要对外分享。
 - Agent 只允许启动白名单任务入口，不接受任意命令、可执行路径、脚本、控制器类型或额外 runner 参数。
 - 运行中同一时间只接受一个任务；不同的 `request_id` 在忙碌时返回冲突，不启动第二个 runner。
 - 远程桌面软件窗口模式、多设备批量管理、服务器主动推送与离线队列不在本计划范围内。
@@ -316,7 +326,7 @@ $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 
 仓库的 [android/](android/README.md) 目录提供一个独立的 Android App（纯 Java + Android Framework，minSdk 26），通过同一套 `/v1/commands` 协议控制远端 Agent，方便在手机上查看状态/日志、启动任务和停止任务。它不传输远程桌面画面，也不在本机运行游戏。
 
-- App 内可配置 Agent URL、令牌与 CA 证书；令牌使用 Android Keystore 加密保存。**非回环地址必须使用 HTTPS**（推荐 Tailscale HTTPS 或远端 Agent 自带 TLS），自签名证书需在 App 中导入 CA PEM。
+- App 内可配置 Agent URL、证书指纹（推荐）、令牌与可选 CA 证书；令牌使用 Android Keystore 加密保存。**非回环地址必须使用 HTTPS**（推荐 Tailscale HTTPS 或远端 Agent 自带 TLS）。首次连接自签 Agent 时点击「读取并核对」：App 只做不发送令牌的 TLS 握手读取证书 SHA-256 指纹，经确认后保存；也可继续导入 CA PEM（与指纹二选一，选 CA 会清空指纹）。
 - 控制页支持启动/停止/刷新和启动回执；任务页可编辑与桌面端相同的 10 项任务配置；日志页按 `seq` 增量读取。
 - 启动请求在超时/5xx 等不确定失败后会保留 `request_id` 与 payload，重试时复用同一个 `request_id` 实现幂等；放弃本机记录不会停止远端任务。
 - App 只在前台轮询，不包含后台服务或推送通知；关闭 App 不会停止远端任务。构建与完整使用说明见 [android/README.md](android/README.md)。

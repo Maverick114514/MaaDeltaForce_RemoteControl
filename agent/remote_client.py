@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import functools
+import hmac
+import http.client
 import json
+import math
 import socket
 import ssl
 import urllib.error
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 from agent.remote_protocol import PROTOCOL_VERSION, RemoteProtocolError
+from agent.remote_tls import certificate_fingerprint, normalize_fingerprint
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ORIGINAL_URLOPEN = urllib.request.urlopen
@@ -60,6 +66,115 @@ def _error_from_body(obj: Any, default_code: str, default_message: str) -> tuple
     return code, _truncate(message)
 
 
+@dataclass(frozen=True)
+class _ParsedAgentUrl:
+    base_url: str
+    scheme: str
+    host: str
+    port: int
+
+
+def _parse_agent_url(base_url: str) -> _ParsedAgentUrl:
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("缺少远端 Agent URL")
+    raw = base_url.strip()
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("远端 Agent URL 只支持 http/https")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("远端 Agent URL 不能包含用户名或密码")
+    if parts.query or parts.fragment:
+        raise ValueError("远端 Agent URL 不能包含查询参数或片段")
+    try:
+        explicit_port = parts.port
+    except ValueError:
+        raise ValueError("远端 Agent URL 端口无效") from None
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError("远端 Agent URL 缺少主机名")
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError("非回环地址必须使用 https://")
+    default_port = 443 if scheme == "https" else 80
+    return _ParsedAgentUrl(
+        base_url=raw,
+        scheme=scheme,
+        host=host,
+        port=explicit_port if explicit_port is not None else default_port,
+    )
+
+
+class _FingerprintMismatch(OSError):
+    pass
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """只信任指定 SHA-256 指纹的服务器证书，不依赖系统 CA/主机名校验。"""
+
+    def __init__(self, host: str, *, fingerprint: str, **kwargs: Any) -> None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        super().__init__(host, context=context, **kwargs)
+        self._pinned_fingerprint = fingerprint
+
+    def connect(self) -> None:
+        super().connect()
+        try:
+            der = self.sock.getpeercert(binary_form=True) if self.sock is not None else None
+            if not der:
+                raise _FingerprintMismatch("远端未提供 TLS 证书")
+            actual = certificate_fingerprint(der)
+            if not hmac.compare_digest(actual, self._pinned_fingerprint):
+                raise _FingerprintMismatch(
+                    f"远端证书指纹不匹配：期望 {self._pinned_fingerprint}，实际 {actual}"
+                )
+        except Exception:
+            self.close()
+            raise
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, fingerprint: str) -> None:
+        super().__init__()
+        self._fingerprint = fingerprint
+
+    def https_open(self, req: Any) -> Any:
+        return self.do_open(
+            functools.partial(_PinnedHTTPSConnection, fingerprint=self._fingerprint),
+            req,
+        )
+
+
+def probe_agent_fingerprint(base_url: str, *, timeout: float = 10.0) -> str:
+    """TLS 握手读取远端证书 SHA-256 指纹；不发送令牌或任何 HTTP 数据。"""
+    parsed = _parse_agent_url(base_url)
+    if parsed.scheme != "https":
+        raise ValueError("读取远端证书指纹需要 https:// 地址；回环 http 连接无需指纹")
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError):
+        raise ValueError("timeout 必须是正数") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("timeout 必须是正数")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((parsed.host, parsed.port), timeout=seconds) as raw:
+            with context.wrap_socket(raw, server_hostname=parsed.host) as tls:
+                der = tls.getpeercert(binary_form=True)
+    except (OSError, ssl.SSLError) as exc:
+        raise RemoteAgentError(
+            "tls_probe_failed",
+            _truncate(f"无法读取远端证书指纹：{exc}"),
+            None,
+        ) from None
+    if not der:
+        raise RemoteAgentError("tls_probe_failed", "远端未提供 TLS 证书", None)
+    return certificate_fingerprint(der)
+
+
 class RemoteAgentClient:
     def __init__(
         self,
@@ -67,32 +182,28 @@ class RemoteAgentClient:
         token: str,
         *,
         ca_file: str | None = None,
+        fingerprint: str | None = None,
         timeout: float = 10.0,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         if not isinstance(token, str) or not token:
             raise ValueError("token 必须是非空字符串")
-        if not isinstance(base_url, str) or not base_url.strip():
-            raise ValueError("缺少远端 Agent URL")
+        parsed = _parse_agent_url(base_url)
         if ca_file and ssl_context is not None:
             raise ValueError("ca_file 与 ssl_context 不能同时传入")
-        parts = urlsplit(base_url.strip())
-        scheme = parts.scheme.lower()
-        if scheme not in ("http", "https"):
-            raise ValueError("远端 Agent URL 只支持 http/https")
-        if parts.username is not None or parts.password is not None:
-            raise ValueError("远端 Agent URL 不能包含用户名或密码")
-        if parts.query or parts.fragment:
-            raise ValueError("远端 Agent URL 不能包含查询参数或片段")
-        try:
-            _ = parts.port
-        except ValueError:
-            raise ValueError("远端 Agent URL 端口无效") from None
-        host = (parts.hostname or "").lower()
-        if not host:
-            raise ValueError("远端 Agent URL 缺少主机名")
-        if scheme == "http" and host not in _LOOPBACK_HOSTS:
-            raise ValueError("非回环地址必须使用 https://")
+        pin: str | None = None
+        if fingerprint is not None:
+            if not isinstance(fingerprint, str):
+                raise ValueError("证书指纹必须是字符串")
+            if fingerprint.strip():
+                pin = normalize_fingerprint(fingerprint)
+        if pin is not None:
+            if ca_file:
+                raise ValueError("证书指纹与 ca_file 不能同时配置，请只选择一种信任方式")
+            if ssl_context is not None:
+                raise ValueError("证书指纹与 ssl_context 不能同时配置")
+            if parsed.scheme != "https":
+                raise ValueError("http:// 连接不能使用证书指纹")
 
         if ssl_context is not None:
             if not isinstance(ssl_context, ssl.SSLContext):
@@ -108,18 +219,22 @@ class RemoteAgentClient:
         else:
             resolved_context = None
 
-        self.base_url = base_url.strip()
+        self.base_url = parsed.base_url
         self._token = token
         self._ca_file = ca_file
+        self._fingerprint = pin
         self._timeout = float(timeout)
         self._ssl_context = resolved_context
-        self._scheme = scheme
+        self._scheme = parsed.scheme
         self._endpoint = self.base_url.rstrip("/") + "/v1/commands"
 
     def __repr__(self) -> str:
         return f"RemoteAgentClient(base_url={self.base_url!r})"
 
     def _open(self, request: urllib.request.Request) -> Any:
+        if self._fingerprint is not None and self._scheme == "https":
+            opener = urllib.request.build_opener(_PinnedHTTPSHandler(self._fingerprint))
+            return opener.open(request, timeout=self._timeout)
         opener = urlopen
         if opener is _ORIGINAL_URLOPEN:
             opener = urllib.request.urlopen
@@ -182,6 +297,12 @@ class RemoteAgentClient:
             raise RemoteAgentError(code, message, status=status or None, request_id=rid) from None
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
             reason = getattr(exc, "reason", exc)
+            if isinstance(reason, _FingerprintMismatch):
+                raise RemoteAgentError(
+                    "tls_fingerprint_mismatch",
+                    _truncate(str(reason)),
+                    request_id=rid,
+                ) from None
             raise RemoteAgentError(
                 "network_error",
                 _truncate(f"无法连接远端 Agent: {reason}"),
