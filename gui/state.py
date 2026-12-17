@@ -36,6 +36,7 @@ from agent.profit_service import (
     load_persisted_excludes,
     sync_plan_to_user_config,
 )
+from agent.local_game import executable_paths_match
 from agent.remote_protocol import build_start_payload
 from agent.updater import UpdateInfo, check_for_updates, get_current_version
 from gui.log_formatter import LogEntry, format_log_entry
@@ -269,10 +270,12 @@ class _BITMAPINFO(ctypes.Structure):
     ]
 
 
-def _find_preview_hwnd(env_name: str, controller: str) -> int:
+def _find_preview_hwnd(env_name: str, controller: str, game_exe_path: str = "") -> int:
     """使用 Win32 EnumWindows 极速定位当前目标云游戏/本地客户端窗口句柄。"""
     user32 = ctypes.windll.user32
     if controller == "native":
+        if not str(game_exe_path).strip():
+            return 0
         cls_pat = re.compile(r"^UnrealWindow$")
         title_pat = re.compile(r"三角洲行动")
     else:
@@ -291,6 +294,14 @@ def _find_preview_hwnd(env_name: str, controller: str) -> int:
         user32.GetClassNameW(hwnd, cls_buf, 256)
         user32.GetWindowTextW(hwnd, title_buf, 512)
         if cls_pat.search(cls_buf.value) and title_pat.search(title_buf.value):
+            if controller == "native":
+                from agent.win32_process import get_process_identity
+
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(pid))
+                identity = get_process_identity(int(pid.value))
+                if identity is None or not executable_paths_match(identity[1], game_exe_path):
+                    return True
             found = int(hwnd)
             return False
         return True
@@ -371,14 +382,22 @@ class FastPreviewWorker(QThread):
     frame_ready = Signal(object)  # QImage
     failed = Signal(str)
 
-    def __init__(self, env_name: str, controller: str, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        env_name: str,
+        controller: str,
+        parent: QObject | None = None,
+        *,
+        game_exe_path: str = "",
+    ) -> None:
         super().__init__(parent)
         self.env_name = env_name
         self.controller = controller
+        self.game_exe_path = game_exe_path
 
     def run(self) -> None:
         try:
-            hwnd = _find_preview_hwnd(self.env_name, self.controller)
+            hwnd = _find_preview_hwnd(self.env_name, self.controller, self.game_exe_path)
             if not hwnd:
                 self.failed.emit("未检测到目标窗口")
                 return
@@ -794,7 +813,10 @@ class AppState(QObject):
         self._capture_in_flight = True
         env = str(self.gui_settings.get("env", "prod"))
         ctrl = str(self.gui_settings.get("controller", "auto"))
-        worker = FastPreviewWorker(env, ctrl, parent=self)
+        game_exe_path = ""
+        if ctrl == "native":
+            game_exe_path = str(load_user_config().get("local_game_exe_path") or "").strip()
+        worker = FastPreviewWorker(env, ctrl, parent=self, game_exe_path=game_exe_path)
         self._track_worker(worker)
 
         def on_frame(img: QImage) -> None:

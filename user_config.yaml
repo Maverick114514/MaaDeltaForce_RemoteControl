@@ -26,7 +26,9 @@ stash_full_retry_interval: 1800
 notify_webhook_url: ""
 
 # 本地模式（native）启动与退出
-# 启动器路径留空时不会自动启动游戏，只能接管已运行的游戏窗口
+# 本地游戏可执行文件（客户端主程序 .exe）必填：用于校验游戏窗口所属进程，不会直接启动它
+local_game_exe_path: ""
+# 启动器路径留空时不会自动启动游戏，只能接管已运行且通过可执行文件校验的游戏窗口
 local_launcher_path: ""
 local_launch_timeout_seconds: 180
 local_exit_timeout_seconds: 30

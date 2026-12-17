@@ -42,7 +42,7 @@
 
 ### 1. 启动并进入任务（外层循环启动阶段）
 
-1. 用户选择本地模式并填写 `local_launcher_path`（可选）。
+1. 用户选择本地模式并填写 `local_game_exe_path`（必填，游戏客户端主程序，用于校验窗口所属进程的可执行文件）和 `local_launcher_path`（可选，用于启动游戏）。只接管实际进程可执行文件路径与 `local_game_exe_path` 匹配的游戏窗口；未配置或不匹配时明确报错，不猜测接管。
 2. 外层循环按可自动启动的任务类型（复用 `AUTO_LAUNCH_TASKS`）判断是否启用本地生命周期；`--no-auto-launch`、`--dry-run`、`--test-image` 不自动启动。
 3. 调用 `LocalGameSession.ensure_running()`：
    - 已存在唯一符合条件的游戏窗口：直接采用，不启动启动器，也不点击任何东西。
@@ -175,7 +175,8 @@
 
 | 配置键 | 默认值 | 说明 |
 |---|---|---|
-| `local_launcher_path` | `""` | 启动器 `.exe` 的绝对路径。留空且游戏未运行时启动失败；游戏已运行但留空时只接管现有游戏，不自动退游。 |
+| `local_game_exe_path` | `""` | 必填，游戏客户端主程序 `.exe` 路径。只用于校验窗口所属进程的实际可执行文件，不直接启动它。未配置时本地绑定/截图预览/退出均报错。 |
+| `local_launcher_path` | `""` | 启动器 `.exe` 的绝对路径。留空且游戏未运行时启动失败；游戏已运行且通过可执行文件校验但留空时只接管现有游戏，不自动退游。 |
 | `local_launch_timeout_seconds` | `180` | 启动器启动后等待游戏窗口出现的最长时间。 |
 | `local_exit_timeout_seconds` | `30` | 发送 Alt+F4 后等待原游戏进程退出的最长时间。 |
 | `local_launcher_start_texts` | `["启动游戏", "开始游戏", "进入游戏"]` | 启动器开始按钮文案列表；接受 YAML 列表或单个字符串。 |
@@ -789,7 +790,7 @@ class RemoteLogCursor:
 
 **Interfaces:**
 - `user_config.yaml` 增加 `remote_agent_host: "127.0.0.1"`、`remote_agent_port: 8765`、`remote_agent_tls_cert: ""`、`remote_agent_tls_key: ""`，并加注释说明令牌来自环境变量 `DFMAA_AGENT_TOKEN`；不加入令牌字段。
-- `README.md` 新增“远端 Agent（指令包）”小节，包含：角色图/流程（本地 GUI 或 `remote_ctl.py` → 加密隧道/组网 → 远端 `remote_agent.py` → `maa_runner.py --controller native` → 启动器/游戏）、远端启动命令、令牌设置示例（PowerShell 与 bash）、监听/TLS 配置、Tailscale/SSH 隧道示例或链接、`ping/start/status/logs/stop` 命令、`--request-id` 幂等重试说明、Agent 必须运行在已登录解锁的桌面会话而非 Windows 服务、任务运行期间不传屏幕、停止只会停止 runner 而不是强制关闭游戏、长等待退游/唤醒沿用本地模式配置。明确写出：远端 `user_config.yaml` 必须像本地模式一样配置 `local_launcher_path`，Agent 才能启动游戏；游戏启动、退出、唤醒只由远端 runner 完成。
+- `README.md` 新增“远端 Agent（指令包）”小节，包含：角色图/流程（本地 GUI 或 `remote_ctl.py` → 加密隧道/组网 → 远端 `remote_agent.py` → `maa_runner.py --controller native` → 启动器/游戏）、远端启动命令、令牌设置示例（PowerShell 与 bash）、监听/TLS 配置、Tailscale/SSH 隧道示例或链接、`ping/start/status/logs/stop` 命令、`--request-id` 幂等重试说明、Agent 必须运行在已登录解锁的桌面会话而非 Windows 服务、任务运行期间不传屏幕、停止只会停止 runner 而不是强制关闭游戏、长等待退游/唤醒沿用本地模式配置。明确写出：远端 `user_config.yaml` 必须像本地模式一样配置 `local_game_exe_path`（校验游戏可执行文件）和 `local_launcher_path`，Agent 才能启动游戏；游戏启动、退出、唤醒只由远端 runner 完成。
 - `README.md` 新增“本地任务配置如何下发”说明：`remote_ctl.py start` 默认读取仓库根目录 `user_config.yaml`（`--config` 可覆盖），只把 `tech`/`work`/`medical`/`armor` 四个制造队列和 `auto_exit_cloud_on_wait`、`cloud_exit_min_wait`、`cloud_wake_lead_seconds`、`cloud_keepalive_interval`、`stash_full_retry_interval`、`notify_webhook_url` 共 10 个键作为 `task_config` 发送，并附 `config_version: 1`；任务入口、环境、等级和布尔运行选项来自 CLI 参数。远端用请求里的 `task_config` 覆盖远端基础配置中的同名键，保留远端 `local_*`/`remote_agent_*`，写入 `debug/remote_agent/jobs/<job_id>/user_config.yaml` 后通过 `DFMAA_USER_CONFIG` 交给 runner；`config.yaml` 是随代码发布的物品目录，不发也不合并，两端需使用同一版本。队列变化只写任务快照，不修改远端基础 `user_config.yaml`，不回写本地；`status`/`logs` 不返回快照内容，清理 `debug/remote_agent/jobs` 可删除历史快照。
 - `README.md` 新增“本地 GUI 使用远端 Agent”说明：在设置页选择远端运行方式并填写隧道后的 URL/可选 CA 文件，启动前在启动 GUI 的同一终端设置 `DFMAA_AGENT_TOKEN`；令牌不写入 GUI 设置与日志。说明任务按钮、状态文字（运行中/停止中/已完成/已停止/失败）、实时日志与“远端失联，任务可能仍在运行”提示的来源和限制；远端模式不使用本机 `controller`/`cdp_port`/屏幕预览，也不读取或回传远端 `benches/profit_plan` 等文件；关闭窗口或停止监视不等于停止远端任务。说明 `get_logs` 的 `seq`/`since_seq` 增量机制和日志不完整提示。
 - 文档明确：远程桌面软件窗口模式不在本计划内；若没有加密隧道，不要把 Agent 端口直接暴露到公网；非回环监听必须 TLS。

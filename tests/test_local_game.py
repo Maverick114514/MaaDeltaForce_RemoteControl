@@ -14,6 +14,7 @@ from agent.local_game import (
     TextLocator,
     TrackedGame,
     Win32Backend,
+    executable_paths_match,
 )
 
 
@@ -53,6 +54,7 @@ class LocalGameTests(unittest.TestCase):
         return LocalGameSession(
             config or LocalGameConfig(
                 launcher_path=self.launcher_path,
+                game_exe_path=Path(GAME.exe_path),
                 launch_timeout_sec=1.0,
                 exit_timeout_sec=0.0,
                 exit_confirm_delay_sec=0.0,
@@ -94,6 +96,7 @@ class LocalGameTests(unittest.TestCase):
             backend=backend,
             config=LocalGameConfig(
                 launcher_path=self.launcher_path,
+                game_exe_path=Path(GAME.exe_path),
                 exit_timeout_sec=1.0,
                 exit_confirm_delay_sec=0.0,
             ),
@@ -112,6 +115,7 @@ class LocalGameTests(unittest.TestCase):
             backend=backend,
             config=LocalGameConfig(
                 launcher_path=self.launcher_path,
+                game_exe_path=Path(GAME.exe_path),
                 exit_timeout_sec=0.0,
                 exit_confirm_delay_sec=0.0,
             ),
@@ -168,6 +172,7 @@ class LocalGameTests(unittest.TestCase):
         cfg = LocalGameConfig.from_user_config(
             {
                 "local_launcher_path": "C:/DF/launcher.exe",
+                "local_game_exe_path": "C:/DF/DeltaForceClient.exe",
                 "local_launch_timeout_seconds": "90",
                 "local_exit_timeout_seconds": 15,
                 "local_launcher_start_texts": "启动",
@@ -175,21 +180,111 @@ class LocalGameTests(unittest.TestCase):
             }
         )
         self.assertEqual(cfg.launcher_path.as_posix(), "C:/DF/launcher.exe")
+        self.assertEqual(cfg.game_exe_path.as_posix(), "C:/DF/DeltaForceClient.exe")
         self.assertEqual(cfg.launch_timeout_sec, 90.0)
         self.assertEqual(cfg.exit_timeout_sec, 15.0)
         self.assertEqual(cfg.launcher_start_labels, ("启动",))
         self.assertEqual(cfg.exit_confirm_labels, ("确认退出",))
         default = LocalGameConfig.from_user_config({})
         self.assertIsNone(default.launcher_path)
+        self.assertIsNone(default.game_exe_path)
         self.assertEqual(default.launch_timeout_sec, 180.0)
         self.assertEqual(default.launcher_start_labels, ("启动游戏", "开始游戏", "进入游戏"))
+
+    def test_game_exe_path_is_required_for_local_session(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = [GAME]
+        session = self._session(
+            backend=backend,
+            config=LocalGameConfig(launcher_path=None, launch_timeout_sec=1.0),
+        )
+
+        with self.assertRaises(LocalGameError) as ctx:
+            session.ensure_running()
+        self.assertIn("local_game_exe_path", str(ctx.exception))
+        backend.find_game_windows.assert_not_called()
+
+    def test_ensure_running_ignores_window_with_unconfigured_executable(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.return_value = [GAME]
+        session = self._session(
+            backend=backend,
+            config=LocalGameConfig(
+                launcher_path=self.launcher_path,
+                game_exe_path=Path(r"C:\Games\Other.exe"),
+                launch_timeout_sec=1.0,
+            ),
+        )
+
+        with self.assertRaises(LocalGameError) as ctx:
+            session.ensure_running(launch_if_missing=False)
+        self.assertIn("local_game_exe_path", str(ctx.exception))
+        self.assertIsNone(session.current)
+
+    def test_ensure_running_launches_then_accepts_only_matching_executable(self) -> None:
+        wrong = TrackedGame(
+            hwnd=101,
+            pid=201,
+            create_time=301,
+            exe_path=r"C:\Games\Other.exe",
+        )
+        backend = Mock(spec=Win32Backend)
+        backend.find_game_windows.side_effect = [[wrong], [wrong], [GAME]]
+        backend.find_launcher_window.return_value = 501
+        backend.ensure_foreground.return_value = True
+        backend.click_hit.return_value = True
+        locator = Mock(spec=TextLocator)
+        locator.locate.return_value = [make_hit()]
+        session = self._session(backend=backend, locator=locator)
+
+        self.assertEqual(session.ensure_running(), GAME)
+        self.assertEqual(session.current, GAME)
+        backend.start_process.assert_not_called()
+
+    def test_exit_cancelled_when_tracked_executable_is_not_configured(self) -> None:
+        backend = Mock(spec=Win32Backend)
+        backend.process_alive.return_value = True
+        session = self._session(
+            backend=backend,
+            config=LocalGameConfig(
+                launcher_path=self.launcher_path,
+                game_exe_path=Path(r"C:\Games\Other.exe"),
+                exit_timeout_sec=0.0,
+                exit_confirm_delay_sec=0.0,
+            ),
+        )
+        session._current = GAME
+
+        self.assertFalse(session.exit_game())
+        backend.ensure_foreground.assert_not_called()
+        backend.send_alt_f4.assert_not_called()
+        self.assertIsNone(session.current)
+
+    def test_executable_path_comparison_is_case_and_separator_insensitive(self) -> None:
+        self.assertTrue(
+            executable_paths_match(
+                r"C:\Games\DeltaForce.exe",
+                "c:/games/deltaforce.exe",
+            )
+        )
+        self.assertFalse(executable_paths_match("", r"C:\Games\DeltaForce.exe"))
+        self.assertFalse(
+            executable_paths_match(
+                r"C:\Games\Other.exe",
+                r"C:\Games\DeltaForce.exe",
+            )
+        )
 
     def test_ensure_running_adopts_existing_game_without_launcher(self) -> None:
         backend = Mock(spec=Win32Backend)
         backend.find_game_windows.return_value = [GAME]
         session = self._session(
             backend=backend,
-            config=LocalGameConfig(launcher_path=None, launch_timeout_sec=1.0),
+            config=LocalGameConfig(
+                launcher_path=None,
+                game_exe_path=Path(GAME.exe_path),
+                launch_timeout_sec=1.0,
+            ),
         )
 
         self.assertEqual(session.ensure_running(), GAME)
@@ -201,7 +296,11 @@ class LocalGameTests(unittest.TestCase):
         backend.find_game_windows.return_value = []
         session = self._session(
             backend=backend,
-            config=LocalGameConfig(launcher_path=None, launch_timeout_sec=1.0),
+            config=LocalGameConfig(
+                launcher_path=None,
+                game_exe_path=Path(GAME.exe_path),
+                launch_timeout_sec=1.0,
+            ),
         )
 
         with self.assertRaises(LocalGameError) as ctx:
@@ -221,6 +320,7 @@ class LocalGameTests(unittest.TestCase):
         locator.locate.return_value = [hit]
         config = LocalGameConfig(
             launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
             launch_timeout_sec=1.0,
             exit_confirm_delay_sec=0.0,
         )
@@ -270,6 +370,7 @@ class LocalGameTests(unittest.TestCase):
         locator.locate.return_value = []
         config = LocalGameConfig(
             launcher_path=self.launcher_path,
+            game_exe_path=Path(GAME.exe_path),
             launch_timeout_sec=0.0,
             exit_confirm_delay_sec=0.0,
         )

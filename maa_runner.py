@@ -514,16 +514,18 @@ def main() -> int:
     )
 
     local_game: LocalGameSession | None = None
-    if plan.local_auto_launch:
+    if plan.mode == "local" and not args.test_image:
         try:
             local_cfg = LocalGameConfig.from_user_config(startup_user_config)
             local_game = LocalGameSession(
                 local_cfg,
-                text_locator=MaaTextLocator(RESOURCE_DIR),
+                text_locator=(
+                    MaaTextLocator(RESOURCE_DIR) if plan.local_auto_launch else None
+                ),
             )
-            local_game.ensure_running()
+            local_game.ensure_running(launch_if_missing=plan.local_auto_launch)
         except LocalGameError as exc:
-            print(f"[Runner] ❌ 本地游戏启动失败: {exc}")
+            print(f"[Runner] ❌ 本地游戏窗口校验或启动失败: {exc}")
             return 1
 
     def _current_local_hwnd() -> int | None:

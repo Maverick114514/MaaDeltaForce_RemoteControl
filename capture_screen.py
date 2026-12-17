@@ -17,6 +17,13 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 from maa.toolkit import Toolkit
 
+from agent.craft_service import load_user_config
+from agent.local_game import (
+    LocalGameConfig,
+    LocalGameError,
+    LocalGameSession,
+    Win32Backend,
+)
 from cdp_controller import CdpCloudController
 from maa_runner import find_target_hwnd
 
@@ -62,8 +69,19 @@ def main() -> int:
             keyboard_method=MaaWin32InputMethodEnum.PostMessage,
         )
     else:
-        hwnd, cls, title = find_target_hwnd(r"^UnrealWindow$", r"三角洲行动")
-        print(f"[Capture][{args.env.upper()}] 已匹配窗口: HWND={hwnd}, class={cls!r}, title={title!r}")
+        try:
+            local_cfg = LocalGameConfig.from_user_config(load_user_config())
+            game = LocalGameSession(
+                local_cfg,
+                backend=Win32Backend(),
+            ).ensure_running(launch_if_missing=False)
+        except LocalGameError as exc:
+            raise RuntimeError(f"本地游戏窗口校验失败: {exc}") from exc
+        hwnd, cls, title = game.hwnd, "UnrealWindow", "(已按可执行文件校验)"
+        print(
+            f"[Capture][{args.env.upper()}] 已匹配本地游戏窗口: HWND={hwnd}, "
+            f"pid={game.pid}, exe={game.exe_path}"
+        )
         ctrl = Win32Controller(
             hWnd=hwnd,
             screencap_method=MaaWin32ScreencapMethodEnum.DXGI_DesktopDup_Window,

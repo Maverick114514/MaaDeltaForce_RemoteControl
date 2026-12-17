@@ -133,18 +133,19 @@
 
 ```yaml
 # user_config.yaml
-local_launcher_path: "C:/Program Files/DF/launcher.exe"  # 留空 = 不自动启动，只接管已运行窗口
-local_launch_timeout_seconds: 180                          # 等待启动器/游戏的超时
-local_exit_timeout_seconds: 30                             # Alt+F4 后等待进程退出的超时
+local_game_exe_path: "C:/Program Files/DF/DeltaForceClient.exe"  # 必填：只校验游戏进程，不会直接启动它
+local_launcher_path: "C:/Program Files/DF/launcher.exe"           # 留空 = 不自动启动，只接管已运行窗口
+local_launch_timeout_seconds: 180                                 # 等待启动器/游戏的超时
+local_exit_timeout_seconds: 30                                    # Alt+F4 后等待进程退出的超时
 local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
 local_exit_confirm_texts: ["确认退出"]
 ```
 
-设置页「自动化与控制器 → 本地游戏启动器」可直接选择 `.exe` 并自动保存到 `user_config.yaml`。
+设置页「自动化与控制器 → 本地游戏启动器 / 本地游戏可执行文件」可分别选择 `.exe` 并自动保存到 `user_config.yaml`。`local_game_exe_path` 必须指向三角洲客户端主程序；本地模式在接管窗口、绑定控制器、退出和重新唤醒前，都会核对窗口所属进程的实际可执行文件路径。未配置或路径不匹配时不会接管该窗口。
 
 ### 流程
 
-1. **初始启动**：已有唯一游戏窗口则直接接管；没有游戏时启动启动器（已有启动器窗口则复用，不重复拉起），在启动器窗口上 OCR 查找唯一的 `local_launcher_start_texts` 文案并点击一次，然后等待游戏窗口出现。
+1. **初始启动**：已有唯一且可执行文件路径与 `local_game_exe_path` 一致的游戏窗口则直接接管；没有匹配的游戏时启动启动器（已有启动器窗口则复用，不重复拉起），在启动器窗口上 OCR 查找唯一的 `local_launcher_start_texts` 文案并点击一次，然后等待可执行文件路径匹配的游戏窗口出现。
 2. **长等待退游**：无人值守循环中距下次收菜 ≥ `cloud_exit_min_wait` 且开启「等待期间自动退出游戏」时，把游戏窗口切到前台，校验 `GetForegroundWindow` 为该窗口后用 `SendInput` 发送 Alt+F4（等价手动 Alt+F4）；出现唯一 `local_exit_confirm_texts` 文案时点击确认。不会使用 `TerminateProcess`/`taskkill`，超时则报告失败并保持游戏在线。
 3. **到点唤醒**：休眠到下次收菜前 `cloud_wake_lead_seconds` 时重新执行启动流程，游戏窗口出现并重新绑定后继续原任务。
 4. **停止任务**：休眠中收到停止信号不会重新拉起游戏；运行中停止只停止 Maa 任务，不会强制关闭游戏。安全验证异常会请求退出并停止任务，需要人工完成验证。
@@ -153,8 +154,9 @@ local_exit_confirm_texts: ["确认退出"]
 
 - 启动器的账号登录、更新提示、渠道选择、游戏安全验证等弹窗**不会自动处理**；遇到无法识别的弹窗时请在启动器/游戏内手动完成，或调整 `local_launcher_start_texts`。
 - OCR 仅在启动器上查找明确的开始文案；多个命中时不会猜测点击。
-- 本地模式只记录游戏窗口所属进程的 PID、创建时间、可执行文件路径和窗口句柄，不结束启动器、反作弊服务或其他进程。
-- 若 `local_launcher_path` 留空或使用 `--no-auto-launch`，本地模式只接管已运行的游戏，等待期间保持在线（不会发送云游戏保活 hover）。
+- 本地模式只记录可执行文件路径与 `local_game_exe_path` 匹配的游戏窗口所属进程的 PID、创建时间、可执行文件路径和窗口句柄；不追踪启动器父子进程关系，也不结束启动器、反作弊服务或其他进程。
+- 必须配置 `local_game_exe_path`；未配置或窗口所属进程路径不匹配时会明确报错，不会猜测接管。若同时配置了 `local_launcher_path`，启动器拉起游戏后也必须出现匹配 `local_game_exe_path` 的窗口才会绑定。
+- 若 `local_launcher_path` 留空或使用 `--no-auto-launch`，本地模式只接管已运行且通过可执行文件校验的游戏，等待期间保持在线（不会发送云游戏保活 hover）。
 - 使用 `--no-auto-exit` 可禁用长等待自动退游。
 
 ---
@@ -175,7 +177,7 @@ local_exit_confirm_texts: ["确认退出"]
 ```
 
 - **桌面会话要求**：Agent 必须运行在远端**已登录并解锁的交互式桌面会话**中，不能作为 Windows 服务运行；否则启动器/游戏无法出现在可交互桌面上。
-- **远端启动器配置**：远端 `user_config.yaml` 必须像本地模式一样配置 `local_launcher_path`，Agent 才能启动游戏；留空时只能接管远端已经运行的游戏窗口。游戏启动、退出、唤醒只由远端 runner 完成，Agent 只管理本次 runner 子进程。
+- **远端启动器配置**：远端 `user_config.yaml` 必须配置 `local_game_exe_path`（游戏客户端主程序路径，用于校验进程）以及 `local_launcher_path`，Agent 才能启动游戏；启动器留空时只能接管远端已经运行且通过可执行文件校验的游戏窗口。`local_*` 是机器相关配置，不在任务配置快照里，由远端自己的 `user_config.yaml` 提供。游戏启动、退出、唤醒只由远端 runner 完成，Agent 只管理本次 runner 子进程。
 - **不传屏幕**：任务运行期间不传屏幕、不做远程桌面控制、不回传远端 `benches/`、`profit_plan` 等文件。首版不包含“远程桌面软件窗口截图”模式。
 - **版本一致**：`config.yaml` 是随代码发布的物品目录，不随指令包发送；本地与远端需使用同一版本的代码与配置目录。
 

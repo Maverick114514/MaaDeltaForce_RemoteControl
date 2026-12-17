@@ -119,9 +119,23 @@ class SettingsPage(ScrollArea):
         grp_auto.addSettingCard(c_launch)
         self._cards.append(c_launch)
 
+        c_game_exe = SettingsRowCard(
+            "本地游戏可执行文件（必填）",
+            "本地模式只接管可执行文件路径与此项一致的游戏窗口进程；只用于校验，不会直接启动游戏",
+            container,
+        )
+        self.edit_local_game_exe = LineEdit(c_game_exe)
+        self.edit_local_game_exe.setPlaceholderText(r"C:\path\to\DeltaForceClient.exe")
+        self.edit_local_game_exe.setMinimumWidth(320)
+        self.btn_browse_game_exe = PushButton(FluentIcon.FOLDER, "浏览", c_game_exe)
+        c_game_exe.add_control(self.edit_local_game_exe)
+        c_game_exe.add_control(self.btn_browse_game_exe)
+        grp_auto.addSettingCard(c_game_exe)
+        self._cards.append(c_game_exe)
+
         c_auto_exit = SettingsRowCard(
             "等待期间自动退出游戏（省时长）",
-            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏或本地游戏，并在完工前 2.5 分钟自动重启收菜；本地模式需要先配置启动器路径",
+            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏或本地游戏，并在完工前 2.5 分钟自动重启收菜；本地模式需要配置启动器和游戏可执行文件路径",
             container,
         )
         self.sw_auto_exit = SwitchButton(c_auto_exit)
@@ -332,6 +346,7 @@ class SettingsPage(ScrollArea):
             self._update_remote_controls_enabled()
 
             self.edit_local_launcher.setText(str(ucfg.get("local_launcher_path") or ""))
+            self.edit_local_game_exe.setText(str(ucfg.get("local_game_exe_path") or ""))
             self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
             self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
             self.spin_retry.setValue(int(ucfg.get("stash_full_retry_interval") or 1800))
@@ -347,6 +362,9 @@ class SettingsPage(ScrollArea):
         self.edit_local_launcher.textChanged.connect(self._schedule_user_cfg_save)
         self.edit_local_launcher.editingFinished.connect(self._flush_user_config)
         self.btn_browse_launcher.clicked.connect(self._browse_local_launcher)
+        self.edit_local_game_exe.textChanged.connect(self._schedule_user_cfg_save)
+        self.edit_local_game_exe.editingFinished.connect(self._flush_user_config)
+        self.btn_browse_game_exe.clicked.connect(self._browse_local_game_exe)
         self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
         self.spin_keepalive.valueChanged.connect(self._schedule_user_cfg_save)
         self.spin_retry.valueChanged.connect(self._schedule_user_cfg_save)
@@ -488,6 +506,23 @@ class SettingsPage(ScrollArea):
             self.edit_local_launcher.setText(os.path.normpath(path))
             self._flush_user_config()
 
+    def _browse_local_game_exe(self) -> None:
+        current = self.edit_local_game_exe.text().strip()
+        start_dir = str(PROJECT_ROOT)
+        if current:
+            parent = os.path.dirname(current)
+            if parent and os.path.isdir(parent):
+                start_dir = parent
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择本地游戏可执行文件",
+            start_dir,
+            "可执行文件 (*.exe);;所有文件 (*)",
+        )
+        if path:
+            self.edit_local_game_exe.setText(os.path.normpath(path))
+            self._flush_user_config()
+
     def _flush_user_config(self) -> None:
         if self._loading:
             return
@@ -499,6 +534,7 @@ class SettingsPage(ScrollArea):
                 "stash_full_retry_interval": int(self.spin_retry.value()),
                 "notify_webhook_url": self.edit_webhook.text().strip(),
                 "local_launcher_path": self.edit_local_launcher.text().strip(),
+                "local_game_exe_path": self.edit_local_game_exe.text().strip(),
             }
         )
         self._mark_saved()

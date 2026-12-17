@@ -17,9 +17,29 @@ SW_RESTORE = 9
 SW_SHOW = 5
 
 
+def normalize_executable_path(path: str | Path) -> str:
+    """Normalize an executable path for case-insensitive Windows comparison."""
+    text = os.path.expanduser(str(path))
+    return os.path.normcase(os.path.normpath(text)).replace("\\", "/").casefold()
+
+
+def executable_paths_match(actual: str | Path, expected: str | Path) -> bool:
+    actual_text = str(actual).strip()
+    expected_text = str(expected).strip()
+    if not actual_text or not expected_text:
+        return False
+    if normalize_executable_path(actual_text) == normalize_executable_path(expected_text):
+        return True
+    try:
+        return os.path.samefile(actual_text, expected_text)
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class LocalGameConfig:
     launcher_path: Path | None = None
+    game_exe_path: Path | None = None
     launch_timeout_sec: float = 180.0
     exit_timeout_sec: float = 30.0
     exit_confirm_delay_sec: float = 3.0
@@ -61,8 +81,17 @@ class LocalGameConfig:
         if not isinstance(raw_path, str):
             raise LocalGameError("配置项 local_launcher_path 必须是字符串")
         launcher_path = Path(raw_path.strip()).expanduser() if raw_path.strip() else None
+        raw_game_exe = cfg.get("local_game_exe_path", "")
+        if raw_game_exe is None:
+            raw_game_exe = ""
+        if not isinstance(raw_game_exe, str):
+            raise LocalGameError("配置项 local_game_exe_path 必须是字符串")
+        game_exe_path = (
+            Path(raw_game_exe.strip()).expanduser() if raw_game_exe.strip() else None
+        )
         return cls(
             launcher_path=launcher_path,
+            game_exe_path=game_exe_path,
             launch_timeout_sec=_number("local_launch_timeout_seconds", 180.0),
             exit_timeout_sec=_number("local_exit_timeout_seconds", 30.0),
             exit_confirm_delay_sec=_number("local_exit_confirm_delay_seconds", 3.0),
@@ -262,11 +291,9 @@ class Win32Backend:
             return False
         if not target.matches_process(target.pid, identity[0]):
             return False
-        if target.exe_path and identity[1]:
-            return os.path.normcase(os.path.normpath(target.exe_path)) == os.path.normcase(
-                os.path.normpath(identity[1])
-            )
-        return True
+        if not target.exe_path or not identity[1]:
+            return False
+        return executable_paths_match(identity[1], target.exe_path)
 
     def start_process(self, path: Path) -> int:
         if not path.is_file():
@@ -471,23 +498,56 @@ class LocalGameSession:
     def current(self) -> TrackedGame | None:
         return self._current
 
+    def _require_game_exe(self) -> Path:
+        if self.config.game_exe_path is None:
+            raise LocalGameError(
+                "未配置本地游戏可执行文件路径 local_game_exe_path，无法校验游戏窗口所属进程"
+            )
+        return self.config.game_exe_path
+
+    def _matches_configured_exe(self, game: TrackedGame) -> bool:
+        expected = self._require_game_exe()
+        return bool(game.exe_path) and executable_paths_match(game.exe_path, expected)
+
+    def _find_configured_games(self, *, warn_mismatch: bool = True) -> list[TrackedGame]:
+        expected = self._require_game_exe()
+        all_games = self.backend.find_game_windows()
+        matched = [game for game in all_games if self._matches_configured_exe(game)]
+        if all_games and not matched and warn_mismatch:
+            actual = ", ".join(sorted({game.exe_path or "<未知>" for game in all_games}))
+            print(
+                f"[LocalGame] 忽略 {len(all_games)} 个可执行文件不匹配的游戏窗口"
+                f"（要求 {expected}，实际 {actual}）",
+                flush=True,
+            )
+        return matched
+
     def _select_game(self, games: Sequence[TrackedGame]) -> TrackedGame:
         if len(games) != 1:
+            expected = self.config.game_exe_path or "<未配置>"
             raise LocalGameError(
-                f"检测到 {len(games)} 个《三角洲行动》本地游戏窗口，无法确定要接管哪一个；请只保留一个客户端"
+                f"检测到 {len(games)} 个可执行文件匹配 {expected} 的《三角洲行动》游戏窗口，"
+                "无法确定要接管哪一个；请只保留一个客户端"
             )
         return games[0]
 
-    def ensure_running(self) -> TrackedGame:
-        existing = self.backend.find_game_windows()
+    def ensure_running(self, *, launch_if_missing: bool = True) -> TrackedGame:
+        existing = self._find_configured_games()
         if existing:
             game = self._select_game(existing)
             self._current = game
             print(
-                f"[LocalGame] 已接管现有游戏窗口 hwnd={game.hwnd} pid={game.pid}",
+                f"[LocalGame] 已接管现有游戏窗口 hwnd={game.hwnd} pid={game.pid} "
+                f"exe={game.exe_path}",
                 flush=True,
             )
             return game
+
+        if not launch_if_missing:
+            expected = self._require_game_exe()
+            raise LocalGameError(
+                f"未找到可执行文件与 local_game_exe_path 匹配的《三角洲行动》游戏窗口: {expected}"
+            )
 
         path = self.config.launcher_path
         if path is None:
@@ -504,6 +564,7 @@ class LocalGameSession:
 
         deadline = self._clock() + self.config.launch_timeout_sec
         clicked = False
+        warned_mismatch = False
         while True:
             if not clicked:
                 if launcher_hwnd is None:
@@ -533,7 +594,10 @@ class LocalGameSession:
                                         flush=True,
                                     )
 
-            games = self.backend.find_game_windows()
+            warn_now = not warned_mismatch
+            games = self._find_configured_games(warn_mismatch=warn_now)
+            if warn_now:
+                warned_mismatch = True
             if games:
                 game = self._select_game(games)
                 self._current = game
@@ -544,16 +608,20 @@ class LocalGameSession:
                 return game
 
             if self._clock() >= deadline:
+                expected = self._require_game_exe()
                 raise LocalGameError(
-                    f"等待本地游戏窗口超时（{self.config.launch_timeout_sec:g} 秒）；"
+                    f"等待可执行文件匹配 local_game_exe_path 的游戏窗口超时"
+                    f"（{self.config.launch_timeout_sec:g} 秒，要求 {expected}）；"
                     "启动器可能仍在运行，未强制结束。请检查登录/更新/防作弊弹窗，"
-                    "或调整 local_launcher_start_texts"
+                    "或调整 local_launcher_start_texts / local_game_exe_path"
                 )
             self._sleep(self.config.poll_interval_sec)
 
     def is_current_alive(self) -> bool:
         target = self._current
         if target is None:
+            return False
+        if not self._matches_configured_exe(target):
             return False
         return bool(self.backend.process_alive(target))
 
@@ -565,17 +633,29 @@ class LocalGameSession:
     def exit_game(self) -> bool:
         target = self._current
         if target is None:
-            games = self.backend.find_game_windows()
+            try:
+                games = self._find_configured_games()
+            except LocalGameError as exc:
+                print(f"[LocalGame] 校验游戏可执行文件失败: {exc}", flush=True)
+                return False
             if not games:
                 return True
             if len(games) != 1:
                 print(
-                    f"[LocalGame] 检测到 {len(games)} 个游戏窗口，无法确定退出目标",
+                    f"[LocalGame] 检测到 {len(games)} 个匹配的游戏窗口，无法确定退出目标",
                     flush=True,
                 )
                 return False
             target = games[0]
             self._current = target
+
+        if not self._matches_configured_exe(target):
+            print(
+                "[LocalGame] 当前记录的进程可执行文件与 local_game_exe_path 不匹配，已取消退出",
+                flush=True,
+            )
+            self._current = None
+            return False
 
         try:
             alive = self.backend.process_alive(target)
