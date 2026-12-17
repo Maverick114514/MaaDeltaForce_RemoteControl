@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import uuid
 from pathlib import Path
@@ -55,12 +54,9 @@ def build_start_payload(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="remote_ctl.py",
-        description="控制远端 DFMAA Agent（令牌只从环境变量读取）",
+        description="控制远端 DFMAA Agent（令牌从配置文件的 remote_agent_token 读取）",
     )
     parser.add_argument("--url", required=True, help="远端 Agent 的 URL（https 或回环 http）")
-    parser.add_argument(
-        "--token-env", default="DFMAA_AGENT_TOKEN", help="保存 Bearer 令牌的环境变量名"
-    )
     parser.add_argument("--ca-file", default=None, help="自签名证书使用的 CA 文件")
     parser.add_argument(
         "--fingerprint",
@@ -71,7 +67,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         default=None,
-        help="本地 user_config.yaml 路径（默认仓库根目录，仅 start 使用）",
+        help="连接与任务配置文件 user_config.yaml 路径（默认仓库根目录；读取 remote_agent_token 与 start 任务配置）",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -166,21 +162,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     command = args.command
 
-    start_payload: dict[str, Any] | None = None
-    if command == "start":
-        config_path = (
-            Path(args.config).expanduser()
-            if getattr(args, "config", None)
-            else PROJECT_ROOT / "user_config.yaml"
-        )
-        try:
-            user_config = _load_local_config(config_path)
-            start_payload = build_start_payload(args, user_config)
-        except (RemoteProtocolError, _CliError) as exc:
-            message = getattr(exc, "message", None) or str(exc)
-            print(f"本地任务配置无效: {message}", file=sys.stderr)
-            return 1
-
     if command == "fingerprint":
         try:
             value = probe_agent_fingerprint(
@@ -192,13 +173,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(value)
         return 0
 
-    token_env = getattr(args, "token_env", "DFMAA_AGENT_TOKEN")
-    token = os.environ.get(token_env, "")
-    if not token:
+    config_path = (
+        Path(args.config).expanduser()
+        if getattr(args, "config", None)
+        else PROJECT_ROOT / "user_config.yaml"
+    )
+    try:
+        user_config = _load_local_config(config_path)
+    except _CliError as exc:
+        print(f"无法读取连接配置: {exc}", file=sys.stderr)
+        return 1
+    raw_token = user_config.get("remote_agent_token", "")
+    token = raw_token.strip() if isinstance(raw_token, str) else ""
+    if len(token) < 24:
         print(
-            f"缺少环境变量 {token_env}，请先设置远端 Agent 令牌", file=sys.stderr
+            f"配置 {config_path} 中的 remote_agent_token 未填写或长度不足 24 个字符",
+            file=sys.stderr,
         )
         return 1
+
+    start_payload: dict[str, Any] | None = None
+    if command == "start":
+        try:
+            start_payload = build_start_payload(args, user_config)
+        except RemoteProtocolError as exc:
+            message = getattr(exc, "message", None) or str(exc)
+            print(f"本地任务配置无效: {message}", file=sys.stderr)
+            return 1
 
     try:
         client = _create_client(args, token)

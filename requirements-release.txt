@@ -10,6 +10,7 @@ ruamel.yaml>=0.18.6
 rapidfuzz>=3.9.0
 websocket-client>=1.8.0
 Pillow>=10.4.0
+cryptography>=42.0.0
 
 # Fluent GUI 精简组件（仅 Essentials，无 WebEngine/PDF/Addons）
 PySide6-Essentials>=6.7.0

@@ -28,6 +28,7 @@ class FakeState(QObject):
             "run_mode": "remote",
             "remote_agent_url": "https://agent.example:8765",
             "remote_agent_ca_file": r"C:\certs\ca.pem",
+            "remote_agent_token": TOKEN,
             "plan_mode": "profit",
             "env": "prod",
             "profit_level": "2",
@@ -147,8 +148,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
         dialog.queue_edits["medical"].setPlainText("止痛药 | 3\n绷带 | 1")
         dialog.combo_level.setCurrentIndex(1)
         dialog.combo_plan.setCurrentIndex(1)
-        with mock.patch.dict(os.environ, {"DFMAA_AGENT_TOKEN": TOKEN}, clear=False):
-            dialog._on_start_clicked()
+        dialog._on_start_clicked()
         self.assertEqual(len(self.state.saved_gui), 1)
         self.assertEqual(
             self.state.saved_gui[0],
@@ -157,6 +157,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
                 "remote_agent_url": "https://new-agent.example:9443",
                 "remote_agent_ca_file": r"D:\ca\root.pem",
                 "remote_agent_fingerprint": "",
+                "remote_agent_token": TOKEN,
                 "plan_mode": "queue",
                 "env": "prod",
                 "profit_level": "1",
@@ -188,56 +189,55 @@ class RemoteAgentDialogTests(unittest.TestCase):
 
     def test_start_loop_and_dry_run_choices(self):
         dialog = self._dialog()
-        with mock.patch.dict(os.environ, {"DFMAA_AGENT_TOKEN": TOKEN}, clear=False):
-            dialog._on_start_clicked()
-            self.assertEqual(self.state.started[-1]["task"], "BlackSiteProfitLoopEntry")
-            self.assertFalse(self.state.started[-1]["dry_run"])
-            dialog.combo_task.setCurrentIndex(2)
-            self.state.is_running = False
-            dialog._refresh_start_button()
-            dialog._on_start_clicked()
-            self.assertEqual(self.state.started[-1]["task"], "BlackSiteProfitCraftEntry")
-            self.assertEqual(self.state.started[-1]["label"], "仅识别状态 (Dry-Run)")
-            self.assertTrue(self.state.started[-1]["dry_run"])
-            dialog.combo_task.setCurrentIndex(3)
-            self.state.is_running = False
-            dialog._refresh_start_button()
-            dialog._on_start_clicked()
-            self.assertEqual(self.state.started[-1]["task"], "EnterBlackSiteEntry")
+        dialog._on_start_clicked()
+        self.assertEqual(self.state.started[-1]["task"], "BlackSiteProfitLoopEntry")
+        self.assertFalse(self.state.started[-1]["dry_run"])
+        dialog.combo_task.setCurrentIndex(2)
+        self.state.is_running = False
+        dialog._refresh_start_button()
+        dialog._on_start_clicked()
+        self.assertEqual(self.state.started[-1]["task"], "BlackSiteProfitCraftEntry")
+        self.assertEqual(self.state.started[-1]["label"], "仅识别状态 (Dry-Run)")
+        self.assertTrue(self.state.started[-1]["dry_run"])
+        dialog.combo_task.setCurrentIndex(3)
+        self.state.is_running = False
+        dialog._refresh_start_button()
+        dialog._on_start_clicked()
+        self.assertEqual(self.state.started[-1]["task"], "EnterBlackSiteEntry")
 
     def test_invalid_queue_and_webhook_do_not_start_or_save(self):
         dialog = self._dialog()
         dialog.queue_edits["tech"].setPlainText("没有分隔符")
-        with mock.patch.dict(os.environ, {"DFMAA_AGENT_TOKEN": TOKEN}, clear=False):
-            dialog._on_start_clicked()
+        dialog._on_start_clicked()
         self.assertEqual(self.state.started, [])
         self.assertEqual(self.state.saved_user, [])
         self.assertIn("缺少分隔符", dialog.notice_lbl.text())
         dialog.queue_edits["tech"].setPlainText("钛合金 | 1")
         dialog.edit_webhook.setText("ftp://hook.example")
-        with mock.patch.dict(os.environ, {"DFMAA_AGENT_TOKEN": TOKEN}, clear=False):
-            dialog._on_start_clicked()
+        dialog._on_start_clicked()
         self.assertEqual(self.state.started, [])
         self.assertIn("http", dialog.notice_lbl.text())
 
-    def test_token_is_applied_to_process_env_only_and_never_saved(self):
+    def test_token_is_part_of_connection_config_and_never_printed(self):
+        self.state.gui_settings["remote_agent_token"] = ""
         dialog = self._dialog()
-        env = {k: v for k, v in os.environ.items() if k != "DFMAA_AGENT_TOKEN"}
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.assertIn("未设置", dialog.token_status_lbl.text())
-            dialog.edit_token.setText("short")
-            dialog.apply_pending_token()
-            self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
-            self.assertIn("至少需要 24", dialog.notice_lbl.text())
-            dialog.edit_token.setText(TOKEN)
-            self.assertTrue(dialog.apply_pending_token())
-            self.assertEqual(os.environ.get("DFMAA_AGENT_TOKEN"), TOKEN)
-            self.assertEqual(dialog.edit_token.text(), "")
-            self.assertIn("已设置令牌", dialog.token_status_lbl.text())
-            self.assertNotIn(TOKEN, dialog.token_status_lbl.text())
-            self.assertNotIn(TOKEN, dialog.notice_lbl.text())
-            self.assertEqual(self.state.saved_gui, [])
-            self.assertEqual(self.state.saved_user, [])
+        self.assertIn("尚未填写", dialog.token_status_lbl.text())
+        self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
+        dialog.edit_token.setText("short")
+        dialog.btn_save_connection.click()
+        self.assertEqual(self.state.saved_gui, [])
+        self.assertIn("至少需要 24", dialog.notice_lbl.text())
+        dialog.edit_token.setText(TOKEN)
+        dialog.btn_save_connection.click()
+        self.assertEqual(self.state.saved_gui[-1]["remote_agent_token"], TOKEN)
+        self.assertIn("已保存在本机连接配置中", dialog.token_status_lbl.text())
+        self.assertNotIn(TOKEN, dialog.token_status_lbl.text())
+        self.assertNotIn(TOKEN, dialog.notice_lbl.text())
+        self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
+        self.assertEqual(self.state.started, [])
+        self.assertEqual(self.state.saved_user, [])
+        reopened = self._dialog()
+        self.assertEqual(reopened.edit_token.text(), TOKEN)
 
     def test_generate_token_button_fills_random_token_without_persisting(self):
         from gui.remote_agent_dialog import generate_remote_token
@@ -248,17 +248,16 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.assertGreaterEqual(len(first), 24)
         self.assertNotEqual(first, second)
         self.assertTrue(re.fullmatch(r"[A-Za-z0-9_-]+", first))
-        env = {k: v for k, v in os.environ.items() if k != "DFMAA_AGENT_TOKEN"}
-        with mock.patch.dict(os.environ, env, clear=True):
-            dialog.btn_generate_token.click()
-            filled = dialog.edit_token.text()
-            self.assertGreaterEqual(len(filled), 24)
-            self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
-            self.assertIn("已生成随机令牌", dialog.notice_lbl.text())
-            self.assertNotIn(filled, dialog.notice_lbl.text())
-            self.assertNotIn(filled, dialog.token_status_lbl.text())
-            dialog.btn_generate_token.click()
-            self.assertNotEqual(dialog.edit_token.text(), filled)
+        dialog.btn_generate_token.click()
+        filled = dialog.edit_token.text()
+        self.assertGreaterEqual(len(filled), 24)
+        self.assertNotIn("DFMAA_AGENT_TOKEN", os.environ)
+        self.assertIn("已生成随机令牌", dialog.notice_lbl.text())
+        self.assertNotIn(filled, dialog.notice_lbl.text())
+        self.assertNotIn(filled, dialog.token_status_lbl.text())
+        self.assertIn("remote_agent_token", dialog.notice_lbl.text())
+        dialog.btn_generate_token.click()
+        self.assertNotEqual(dialog.edit_token.text(), filled)
         self.assertEqual(self.state.saved_gui, [])
         self.assertEqual(self.state.saved_user, [])
 
@@ -298,10 +297,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
         dialog = self._dialog()
         dialog.edit_url.setText("https://saved-agent.example:9443")
         dialog.edit_ca.setText("")
-        env = dict(os.environ)
-        env["DFMAA_AGENT_TOKEN"] = TOKEN
-        with mock.patch.dict(os.environ, env, clear=True):
-            dialog.btn_save_connection.click()
+        dialog.btn_save_connection.click()
         self.assertEqual(
             self.state.saved_gui[-1],
             {
@@ -309,6 +305,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
                 "remote_agent_url": "https://saved-agent.example:9443",
                 "remote_agent_ca_file": "",
                 "remote_agent_fingerprint": "",
+                "remote_agent_token": TOKEN,
             },
         )
         self.assertEqual(self.state.started, [])
@@ -358,10 +355,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
     def test_save_connection_rejects_invalid_url_without_saving(self):
         dialog = self._dialog()
         dialog.edit_url.setText("http://agent.example:8765")
-        env = dict(os.environ)
-        env["DFMAA_AGENT_TOKEN"] = TOKEN
-        with mock.patch.dict(os.environ, env, clear=True):
-            dialog.btn_save_connection.click()
+        dialog.btn_save_connection.click()
         self.assertEqual(self.state.saved_gui, [])
         self.assertIn("https", dialog.notice_lbl.text())
 
@@ -385,10 +379,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
         fingerprint = ":".join(["AB"] * 32)
         dialog.edit_ca.setText("")
         dialog.edit_fingerprint.setText("sha256:" + fingerprint.lower())
-        env = dict(os.environ)
-        env["DFMAA_AGENT_TOKEN"] = TOKEN
-        with mock.patch.dict(os.environ, env, clear=True):
-            dialog.btn_save_connection.click()
+        dialog.btn_save_connection.click()
         saved = self.state.saved_gui[-1]
         self.assertEqual(saved["remote_agent_fingerprint"], fingerprint)
         self.assertEqual(saved["remote_agent_ca_file"], "")
@@ -399,10 +390,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
         fingerprint = ":".join(["AB"] * 32)
         dialog.edit_ca.setText(r"C:\certs\root.pem")
         dialog.edit_fingerprint.setText(fingerprint)
-        env = dict(os.environ)
-        env["DFMAA_AGENT_TOKEN"] = TOKEN
-        with mock.patch.dict(os.environ, env, clear=True):
-            dialog.btn_save_connection.click()
+        dialog.btn_save_connection.click()
         self.assertEqual(self.state.saved_gui, [])
         self.assertIn("只能填写一种", dialog.notice_lbl.text())
 

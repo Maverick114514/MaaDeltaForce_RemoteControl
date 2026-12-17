@@ -965,15 +965,24 @@ def main(argv: list[str] | None = None) -> int:
     port = raw.get("remote_agent_port", 8765)
     tls_cert = raw.get("remote_agent_tls_cert", "")
     tls_key = raw.get("remote_agent_tls_key", "")
-    if not isinstance(host, str) or not isinstance(tls_cert, str) or not isinstance(tls_key, str):
-        print("远端 Agent 监听配置类型不正确", file=sys.stderr)
+    raw_token = raw.get("remote_agent_token", "")
+    if (
+        not isinstance(host, str)
+        or not isinstance(tls_cert, str)
+        or not isinstance(tls_key, str)
+        or not isinstance(raw_token, str)
+    ):
+        print("远端 Agent 监听或令牌配置类型不正确", file=sys.stderr)
         return 1
     if isinstance(port, bool) or not isinstance(port, int):
         print("remote_agent_port 必须是整数", file=sys.stderr)
         return 1
-    token = os.environ.get("DFMAA_AGENT_TOKEN", "")
+    token = raw_token.strip()
     if len(token) < 24:
-        print("未设置 DFMAA_AGENT_TOKEN 或令牌长度不足 24 个字符", file=sys.stderr)
+        print(
+            "remote_agent_token 未配置或长度不足 24 个字符；请在配置文件中设置",
+            file=sys.stderr,
+        )
         return 1
     if bool(tls_cert) != bool(tls_key):
         print("远端 Agent TLS 证书和私钥必须同时配置", file=sys.stderr)

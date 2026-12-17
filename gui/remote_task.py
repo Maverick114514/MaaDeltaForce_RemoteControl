@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import threading
 import time
 import uuid
@@ -35,7 +34,6 @@ def format_remote_status(state: str, detail: str = "") -> str:
 def create_remote_client(
     gui_settings: Mapping[str, Any],
     *,
-    env: Mapping[str, str] | None = None,
     ssl_context: Any = None,
     fingerprint: str | None = None,
 ) -> RemoteAgentClient:
@@ -58,19 +56,18 @@ def create_remote_client(
             None,
         )
 
-    env_map: Mapping[str, str] = os.environ if env is None else env
-    raw_token = env_map.get("DFMAA_AGENT_TOKEN")
+    raw_token = settings.get("remote_agent_token")
     token = raw_token.strip() if isinstance(raw_token, str) else ""
     if not token:
         raise RemoteAgentError(
             "client_config_error",
-            "未设置环境变量 DFMAA_AGENT_TOKEN，请在启动 GUI 的终端中设置远端令牌",
+            "连接配置中尚未填写远端 Agent 令牌，请在连接设置中填写",
             None,
         )
     if len(token) < _MIN_TOKEN_LEN:
         raise RemoteAgentError(
             "client_config_error",
-            f"环境变量 DFMAA_AGENT_TOKEN 长度至少需要 {_MIN_TOKEN_LEN} 个字符",
+            f"远端 Agent 令牌长度至少需要 {_MIN_TOKEN_LEN} 个字符",
             None,
         )
 

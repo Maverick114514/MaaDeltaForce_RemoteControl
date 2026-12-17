@@ -38,13 +38,13 @@
 
             <TextView
                 style="@style/FieldLabel"
-                android:text="认证令牌 DFMAA_AGENT_TOKEN（至少 24 个字符）" />
+                android:text="认证令牌（保存在连接配置中，至少 24 个字符）" />
 
             <EditText
                 android:id="@+id/edit_token"
                 style="@style/Input"
                 android:fontFamily="monospace"
-                android:hint="DFMAA_AGENT_TOKEN"
+                android:hint="与远端 remote_agent_token 相同"
                 android:importantForAutofill="no"
                 android:inputType="textPassword"
                 android:singleLine="true" />

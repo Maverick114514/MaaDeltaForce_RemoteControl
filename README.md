@@ -189,31 +189,26 @@ local_exit_confirm_texts: ["确认退出"]
 
 ### 1. 启动远端 Agent
 
-在远端仓库根目录设置令牌（**至少 24 个字符**）后启动：
+在远端 `user_config.yaml` 中填写令牌（**至少 24 个字符**）后启动：
 
 ```powershell
-# PowerShell
-$env:DFMAA_AGENT_TOKEN = "请替换为至少24字符的随机令牌"
 .\.venv\Scripts\python.exe remote_agent.py
 # 可选：指定配置文件与任务快照目录
 # .\.venv\Scripts\python.exe remote_agent.py --config .\user_config.yaml --state-dir .\debug\remote_agent
 ```
 
-```bash
-# bash
-export DFMAA_AGENT_TOKEN='请替换为至少24字符的随机令牌'
-.venv/bin/python remote_agent.py
-```
-
-- 令牌只从环境变量 `DFMAA_AGENT_TOKEN` 读取，不写入 `user_config.yaml`、命令行参数、日志或响应。缺失或短于 24 个字符时 Agent 拒绝启动。
-- 监听设置位于远端 `user_config.yaml`：
+- 令牌保存在远端 `user_config.yaml` 的 `remote_agent_token` 中，不在环境变量或命令行参数中传递，也不会回显到日志或响应。缺失或短于 24 个字符时 Agent 拒绝启动。
+- 监听与令牌设置位于远端 `user_config.yaml`：
 
 ```yaml
 remote_agent_host: "127.0.0.1"   # 回环：证书留空时使用 HTTP（配合 SSH 隧道）；监听非回环地址时自动生成自签 HTTPS
 remote_agent_port: 8765
+remote_agent_token: "请替换为至少24字符的随机令牌"
 remote_agent_tls_cert: ""        # 留空：非回环监听首次启动自动生成自签证书；回环监听保持 HTTP
 remote_agent_tls_key: ""         # 自定义证书：证书与私钥必须同时填写
 ```
+
+可用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成随机令牌。
 
 - 证书/私钥留空时：回环监听（`127.0.0.1` / `localhost`）保留 HTTP，兼容原有 SSH 隧道用法；监听非回环地址（例如 `0.0.0.0`、局域网 IP、Tailscale IP）时，Agent 会在状态目录的 `identity/` 下首次生成 RSA-2048 自签证书 `agent.crt` / `agent.key`，以后复用同一张证书，并在启动日志打印 `TLS 证书指纹（SHA-256）：...`，客户端首次连接时核对并固定这个指纹即可（类似 SSH 的首次信任）。回环监听若也想使用 TLS，或想使用自定义证书，同时填写 `remote_agent_tls_cert` 与 `remote_agent_tls_key`，只需填一个会拒绝启动。
 - 证书和私钥只存在远端本机；请备份状态目录中的 `identity/`，删除后重新生成会改变指纹，所有客户端都需要重新核对。**没有加密隧道时不要把 Agent 端口直接暴露到公网**；非回环监听必须使用 HTTPS。可以保持回环监听，用 SSH 隧道或 Tailscale 等提供加密入口：
@@ -227,11 +222,9 @@ ssh -N -L 8765:127.0.0.1:8765 user@remote-host
 
 ### 2. 使用 `remote_ctl.py` 控制
 
-令牌同样通过环境变量提供，`--url` 必填，全局选项写在子命令之前：
+令牌从本机配置文件的 `remote_agent_token` 读取（默认仓库根目录 `user_config.yaml`，可用 `--config` 指定），`--url` 必填，全局选项写在子命令之前：
 
 ```powershell
-$env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
-
 # 读取 Agent 证书指纹（无需令牌，也不会发送令牌）
 .\.venv\Scripts\python.exe remote_ctl.py --url https://127.0.0.1:8765 fingerprint
 
@@ -253,7 +246,7 @@ $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 .\.venv\Scripts\python.exe remote_ctl.py --url http://127.0.0.1:8765 stop
 ```
 
-- 其他常用参数：`--token-env` 指定保存令牌的环境变量名（默认 `DFMAA_AGENT_TOKEN`）；`--fingerprint` 固定 Agent 证书 SHA-256 指纹（推荐，首次信任用 `fingerprint` 子命令读取并与 Agent 启动日志核对）；`--ca-file` 指定自签名证书的 CA 文件（高级，与 `--fingerprint` 二选一）；`--timeout` 请求超时秒数（默认 10）。`fingerprint` 子命令只做不发送任何 HTTP 数据/令牌的 TLS 握手来读取证书指纹，失败返回非 0。`start` 还接受 `--no-auto-exit`、`--no-auto-launch`、`--dry-run`、`--profit` 等白名单开关，完整列表见 `remote_ctl.py --help`。
+- 其他常用参数：`--config` 指定保存 `remote_agent_token`（以及 `start` 任务配置）的 YAML 文件；`--fingerprint` 固定 Agent 证书 SHA-256 指纹（推荐，首次信任用 `fingerprint` 子命令读取并与 Agent 启动日志核对）；`--ca-file` 指定自签名证书的 CA 文件（高级，与 `--fingerprint` 二选一）；`--timeout` 请求超时秒数（默认 10）。`fingerprint` 子命令只做不发送任何 HTTP 数据/令牌的 TLS 握手来读取证书指纹，失败返回非 0。`start` 还接受 `--no-auto-exit`、`--no-auto-launch`、`--dry-run`、`--profit` 等白名单开关，完整列表见 `remote_ctl.py --help`。
 - **幂等重试**：`start` 会在发送前把最终 `request_id` 输出到 stderr。网络超时等不确定失败时，使用同一编号重试不会重复启动任务：
 
 ```powershell
@@ -296,16 +289,15 @@ notify_webhook_url:
 - **任务选项**：选择任务类型（无人值守循环 / 单次收菜制造 / Dry-Run / 自动进入特勤处）、规划模式（联机最高时薪 / 静态队列）、运行环境（prod / dev）与收益档位。任务类型会保存为 `remote_task_kind`（0 循环、1 单次、2 Dry-Run、3 进入特勤处）。
 - **自动化与制造队列**：修改等待时自动退游、退游阈值、唤醒提前量、保活间隔、满仓复检间隔、Webhook，以及四个制造队列。
 - **保存任务设置**：只校验并保存任务选项、自动化参数与四个制造队列（共 10 项任务配置），**不会向远端下发任务**。任务类型、规划模式、环境、档位也会一并保存到本机。
-- **启动远端任务**：会先应用令牌、保存当前连接设置与任务设置，再向远端下发；启动期间按钮禁用，底部「执行回执」固定显示最近 100 条启动回执。
+- **启动远端任务**：会先保存当前连接设置（含令牌）与任务设置，再向远端下发；启动期间按钮禁用，底部「执行回执」固定显示最近 100 条启动回执。
 
-令牌只应用到当前进程环境变量，不写入磁盘或日志；输入框旁的「随机生成」会生成 43 位 URL 安全随机令牌并填入，需在远端 Agent 机器上设置同一个 `DFMAA_AGENT_TOKEN`。也可在 GUI 设置页的「远端 Agent」分组中修改运行方式、URL、证书指纹与 CA（设置页同样可用「读取并核对」完成首次指纹确认）。启动 GUI 的同一终端需先设置 `DFMAA_AGENT_TOKEN`：
+令牌保存在本机连接配置 `gui_settings.json` 的 `remote_agent_token` 中（与 URL、证书指纹/CA 一起保存），不会输出到界面日志；输入框旁的「随机生成」会生成 43 位 URL 安全随机令牌并填入，点「保存连接设置」后生效，同时需在远端 `user_config.yaml` 中设置同一个 `remote_agent_token`。也可在 GUI 设置页的「远端 Agent」分组中修改运行方式、URL、证书指纹、CA 与令牌（设置页同样可用「读取并核对」完成首次指纹确认）。启动 GUI：
 
 ```powershell
-$env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 .\.venv\Scripts\python.exe gui_app.py
 ```
 
-- 远端模式下，任务按钮会下发同一份任务配置快照。GUI 的远端回执只回答两件事：**启动失败时的错误**，以及**任务是否已成功开始运行**（“远端正在连接…”“远端已成功开始运行”“远端启动失败：…”）。“成功开始”以远端 runner 真正进入任务循环为准：runner 须先完成本地启动器/窗口绑定并打印启动标记 `[DFMAA] STARTED`，Agent 才能在回执中标记 `started`；仅进程创建成功不算成功。令牌只从环境变量读取，不写入 `gui_settings.json`、磁盘或日志。
+- 远端模式下，任务按钮会下发同一份任务配置快照。GUI 的远端回执只回答两件事：**启动失败时的错误**，以及**任务是否已成功开始运行**（“远端正在连接…”“远端已成功开始运行”“远端启动失败：…”）。“成功开始”以远端 runner 真正进入任务循环为准：runner 须先完成本地启动器/窗口绑定并打印启动标记 `[DFMAA] STARTED`，Agent 才能在回执中标记 `started`；仅进程创建成功不算成功。令牌作为连接配置保存在 `gui_settings.json`，不会写入日志或回执。
 - GUI 不显示远端日志、任务进度或最终结果，也不持续轮询。确认成功开始后本机恢复空闲；需要查看日志/状态或停止任务，请使用 `remote_ctl.py --url ... logs`、`status`、`stop`（`remote_ctl.py ... start` 启动时也会返回 `job_id`）。若远端仍在运行，GUI 再次启动会收到远端的“忙碌”错误。Agent 的 `get_status` 响应新增 `started` 布尔值（`job.started` 同步），供脚本判断真实启动。
 - 在远端模式下点击“测试连通性”仍会向 `/v1/commands` 发送 `ping`，显示设备名、忙闲、耗时或具体错误，不会启动任务。
 - 弹窗底部的「执行回执」与主页面的「远端执行结果」卡片显示最近 100 条启动回执（带时间戳）：包括启动成功、启动失败错误，以及取消等待、超时等提示。结果卡片始终显示在首页；全局停止任务后，已发出的启动请求仍可能继续，需用 `remote_ctl.py stop` 处理。
@@ -317,7 +309,8 @@ $env:DFMAA_AGENT_TOKEN = "请替换为与远端相同的令牌"
 ### 5. 安全与边界
 
 - 不要在没有加密隧道的情况下把 `remote_agent_port` 暴露到公网；非回环监听必须启用 HTTPS（自动生成自签证书或自定义证书），回环监听可保留 HTTP 供 SSH 隧道使用。客户端拒绝非回环明文 HTTP。
-- 推荐客户端固定 Agent 证书指纹（首次使用需人工与 Agent 启动日志核对；只信任该指纹，不依赖 CA/域名）；`--ca-file` 与 `--fingerprint` 二选一。证书指纹读取（`fingerprint` 子命令 / GUI「读取指纹」/ Android「读取并核对」）只做 TLS 握手，不发送令牌或任何请求体。私钥只留在远端状态目录，不要对外分享。
+- 推荐客户端固定 Agent 证书指纹（首次使用需人工与 Agent 启动日志核对；只信任该指纹，不依赖 CA/域名）；`--ca-file` 与 `--fingerprint` 二选一。
+- 令牌以明文保存在本机 `user_config.yaml` / `gui_settings.json`（Android 使用 Keystore 加密保存），请限制这些配置文件的访问权限，不要提交真实令牌到仓库或截图。证书指纹读取（`fingerprint` 子命令 / GUI「读取指纹」/ Android「读取并核对」）只做 TLS 握手，不发送令牌或任何请求体。私钥只留在远端状态目录，不要对外分享。
 - Agent 只允许启动白名单任务入口，不接受任意命令、可执行路径、脚本、控制器类型或额外 runner 参数。
 - 运行中同一时间只接受一个任务；不同的 `request_id` 在忙碌时返回冲突，不启动第二个 runner。
 - 远程桌面软件窗口模式、多设备批量管理、服务器主动推送与离线队列不在本计划范围内。

@@ -18,8 +18,8 @@ SETTINGS = {
     "run_mode": "remote",
     "remote_agent_url": "https://agent.example.test:8443",
     "remote_agent_ca_file": "",
+    "remote_agent_token": TOKEN,
 }
-ENV = {"DFMAA_AGENT_TOKEN": TOKEN}
 
 
 class FakePingClient:
@@ -44,12 +44,12 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
         client = FakePingClient()
         captured = {}
 
-        def factory(settings, *, env):
+        def factory(settings):
             captured["settings"] = dict(settings)
-            captured["token"] = env["DFMAA_AGENT_TOKEN"]
+            captured["token"] = settings["remote_agent_token"]
             return client
 
-        result = test_remote_connection(SETTINGS, env=ENV, client_factory=factory)
+        result = test_remote_connection(SETTINGS, client_factory=factory)
 
         self.assertTrue(result.ok)
         self.assertEqual(result.device_name, "MY-HOME-PC")
@@ -66,7 +66,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
     def test_success_busy_true_says_task_running(self):
         client = FakePingClient({"device_name": "PC", "busy": True, "state": "running"})
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertTrue(result.ok)
         self.assertIs(result.busy, True)
@@ -75,7 +75,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
     def test_success_tolerates_missing_device_fields(self):
         client = FakePingClient({})
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertTrue(result.ok)
         self.assertEqual(result.device_name, "远端 Agent")
@@ -87,18 +87,18 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
             error=RemoteAgentError("unauthorized", f"bad token {TOKEN}", status=401)
         )
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertIn("认证失败", result.message)
-        self.assertIn("DFMAA_AGENT_TOKEN", result.message)
+        self.assertIn("拒绝了令牌", result.message)
         self.assertNotIn(TOKEN, result.message)
         self.assertEqual(result.error_code, "unauthorized")
 
     def test_forbidden_is_explained(self):
         client = FakePingClient(error=RemoteAgentError("forbidden", "no", status=403))
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertIn("认证失败", result.message)
@@ -110,7 +110,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
             )
         )
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertIn("连接失败", result.message)
@@ -122,7 +122,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
             error=RemoteAgentError("network_error", "无法连接远端 Agent: timed out")
         )
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertIn("连接超时", result.message)
@@ -135,7 +135,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
             )
         )
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertIn("TLS/证书校验失败", result.message)
@@ -148,7 +148,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
             )
         )
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertEqual(result.error_code, "tls_fingerprint_mismatch")
@@ -158,11 +158,13 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
     def test_config_error_does_not_contact_network(self):
         called = []
 
-        def factory(settings, *, env):
+        def factory(settings):
             called.append(True)
-            raise RemoteAgentError("client_config_error", "未设置环境变量 DFMAA_AGENT_TOKEN")
+            raise RemoteAgentError("client_config_error", "连接配置中尚未填写远端 Agent 令牌")
 
-        result = test_remote_connection(SETTINGS, env={}, client_factory=factory)
+        settings = dict(SETTINGS)
+        settings.pop("remote_agent_token")
+        result = test_remote_connection(settings, client_factory=factory)
         self.assertFalse(result.ok)
         self.assertIn("配置错误", result.message)
         self.assertEqual(result.error_code, "client_config_error")
@@ -170,7 +172,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
     def test_invalid_ping_response_is_protocol_error(self):
         client = FakePingClient(["not", "a", "mapping"])
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertIn("远端响应异常", result.message)
@@ -179,7 +181,7 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
     def test_unexpected_exception_is_contained(self):
         client = FakePingClient(error=RuntimeError("boom"))
         result = test_remote_connection(
-            SETTINGS, env=ENV, client_factory=lambda settings, *, env: client
+            SETTINGS, client_factory=lambda settings: client
         )
         self.assertFalse(result.ok)
         self.assertIn("boom", result.message)
@@ -190,8 +192,7 @@ class RemoteConnectivityWorkerTests(unittest.TestCase):
         client = FakePingClient()
         worker = RemoteConnectivityWorker(
             SETTINGS,
-            env=ENV,
-            client_factory=lambda settings, *, env: client,
+            client_factory=lambda settings: client,
         )
         results = []
         worker.result_ready.connect(results.append)
@@ -209,8 +210,7 @@ class RemoteConnectivityWorkerTests(unittest.TestCase):
         )
         worker = RemoteConnectivityWorker(
             SETTINGS,
-            env=ENV,
-            client_factory=lambda settings, *, env: client,
+            client_factory=lambda settings: client,
         )
         results = []
         worker.result_ready.connect(results.append)

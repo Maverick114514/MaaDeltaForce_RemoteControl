@@ -72,10 +72,13 @@ def run_portable_smoke(portable_dir: Path) -> int:
     bat_files = list(root.rglob("*.bat"))
     assert not bat_files, f"Unexpected .bat files in portable release: {bat_files}"
     assert (root / "DeltaForceMaa.exe").is_file(), "Missing DeltaForceMaa.exe"
+    assert (root / "remote_agent.py").is_file(), "Missing remote_agent.py"
+    assert (root / "remote_ctl.py").is_file(), "Missing remote_ctl.py"
     assert (root / "config" / "release_mode.json").is_file(), "Missing config/release_mode.json"
     assert not (root / "cloud-shell" / "cache").exists(), "Unexpected cloud-shell/cache in release"
 
     from PIL import Image  # noqa: F401
+    import cryptography  # noqa: F401
     import numpy  # noqa: F401
     import rapidfuzz  # noqa: F401
     import websocket  # noqa: F401

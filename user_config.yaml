@@ -39,12 +39,15 @@ local_launcher_start_texts: ["启动游戏", "开始游戏", "进入游戏"]
 local_launcher_login_texts: ["登录已失效", "登录失效", "重新登录", "登录", "扫码登录", "扫码", "请登录", "账号登录", "QQ登录", "微信登录"]
 local_exit_confirm_texts: ["确认退出"]
 
-# 远端 Agent（指令包）监听设置
-# 令牌不写入本文件：远端服务从环境变量 DFMAA_AGENT_TOKEN 读取
+# 远端 Agent（指令包）监听与连接配置
+# remote_agent_token：客户端与 Agent 共用的访问令牌，至少 24 个字符。
+# 远端 Agent、本地 GUI 和 remote_ctl.py 读取同一个配置键；请改成随机值并妥善保管。
+# 随机生成示例（PowerShell）：python -c "import secrets; print(secrets.token_urlsafe(32))"
 # 证书/私钥留空时：回环监听使用 HTTP（配合 SSH 隧道）；非回环监听首次启动会在
 # 状态目录 identity/ 自动生成自签证书并启用 HTTPS。自定义证书时两者必须同时填写。
 # 没有加密隧道时不要直接暴露到公网
 remote_agent_host: "127.0.0.1"
 remote_agent_port: 8765
+remote_agent_token: ""
 remote_agent_tls_cert: ""
 remote_agent_tls_key: ""

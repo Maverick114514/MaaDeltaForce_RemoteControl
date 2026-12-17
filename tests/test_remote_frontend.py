@@ -237,8 +237,8 @@ class RemoteClientFactoryTests(unittest.TestCase):
                     "run_mode": "remote",
                     "remote_agent_url": " https://agent.example:8765/ ",
                     "remote_agent_ca_file": " C:/certs/ca.pem ",
+                    "remote_agent_token": "  " + TOKEN + "  ",
                 },
-                env={"DFMAA_AGENT_TOKEN": "  " + TOKEN + "  "},
             )
             self.assertIs(client, instance)
             args, kwargs = cls.call_args
@@ -247,20 +247,20 @@ class RemoteClientFactoryTests(unittest.TestCase):
                 kwargs, {"ca_file": "C:/certs/ca.pem", "fingerprint": None}
             )
 
-        for settings, env in (
-            ({"run_mode": "local", "remote_agent_url": "https://a.test"}, {"DFMAA_AGENT_TOKEN": TOKEN}),
-            ({"run_mode": "remote", "remote_agent_url": "   "}, {"DFMAA_AGENT_TOKEN": TOKEN}),
-            ({"run_mode": "remote", "remote_agent_url": "https://a.test"}, {}),
+        for settings in (
+            {"run_mode": "local", "remote_agent_url": "https://a.test", "remote_agent_token": TOKEN},
+            {"run_mode": "remote", "remote_agent_url": "   ", "remote_agent_token": TOKEN},
+            {"run_mode": "remote", "remote_agent_url": "https://a.test"},
         ):
             with self.subTest(settings=settings):
                 with self.assertRaises(RemoteAgentError) as ctx:
-                    create_remote_client(settings, env=env)
+                    create_remote_client(settings)
                 self.assertEqual(ctx.exception.code, "client_config_error")
                 self.assertNotIn(TOKEN, str(ctx.exception))
 
         with mock.patch("gui.remote_task.RemoteAgentClient", side_effect=ValueError(f"bad token {TOKEN}")):
             with self.assertRaises(RemoteAgentError) as ctx:
-                create_remote_client({"run_mode": "remote", "remote_agent_url": "https://a.test"}, env={"DFMAA_AGENT_TOKEN": TOKEN})
+                create_remote_client({"run_mode": "remote", "remote_agent_url": "https://a.test", "remote_agent_token": TOKEN})
         self.assertNotIn(TOKEN, str(ctx.exception))
         self.assertIn("***", str(ctx.exception))
 
@@ -273,8 +273,8 @@ class RemoteClientFactoryTests(unittest.TestCase):
                     "remote_agent_url": "https://agent.example:8765",
                     "remote_agent_fingerprint": " sha256:" + fingerprint.lower() + " ",
                     "remote_agent_ca_file": "",
+                    "remote_agent_token": TOKEN,
                 },
-                env={"DFMAA_AGENT_TOKEN": TOKEN},
             )
             args, kwargs = cls.call_args
             self.assertEqual(kwargs, {"ca_file": None, "fingerprint": fingerprint})

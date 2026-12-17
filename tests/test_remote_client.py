@@ -324,6 +324,7 @@ VALID_LOCAL_CONFIG = {
     "notify_webhook_url": "https://example.test/hook",
     "local_launcher_path": r"D:\secret\launcher.exe",
     "remote_agent_host": "127.0.0.1",
+    "remote_agent_token": "super-secret-token-value",
 }
 
 
@@ -382,7 +383,7 @@ class RemoteCtlTests(unittest.TestCase):
     def _run(self, argv, env=None):
         stdout = io.StringIO()
         stderr = io.StringIO()
-        environment = {"DFMAA_AGENT_TOKEN": "super-secret-token-value"}
+        environment = {"PATH": os.environ.get("PATH", "")}
         if env:
             environment.update(env)
         with mock.patch.dict(os.environ, environment, clear=True), mock.patch.object(
@@ -513,9 +514,9 @@ class RemoteCtlTests(unittest.TestCase):
                 ):
                     stdout = io.StringIO()
                     stderr = io.StringIO()
-                    with mock.patch.dict(
-                        os.environ, {"DFMAA_AGENT_TOKEN": "super-secret-token-value"}, clear=True
-                    ), redirect_stdout(stdout), redirect_stderr(stderr):
+                    with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(
+                        stdout
+                    ), redirect_stderr(stderr):
                         code = remote_ctl.main(
                             [
                                 "--url",
@@ -529,23 +530,39 @@ class RemoteCtlTests(unittest.TestCase):
                 self.assertTrue(stderr.getvalue().strip())
                 self.assertNotIn("SECRET_VALUE", stderr.getvalue())
 
-    def test_cli_reads_token_from_env_and_never_prints_it(self):
+    def test_cli_reads_token_from_config_and_never_prints_it(self):
         code, out, err = self._run(
-            ["--url", "http://127.0.0.1:8765", "status"]
+            [
+                "--url",
+                "http://127.0.0.1:8765",
+                "--config",
+                str(self.config_path),
+                "status",
+            ]
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(FakeClient.instances[0].token, "super-secret-token-value")
         self.assertNotIn("super-secret-token-value", out + err)
 
+        no_token = self.tmp / "no_token.yaml"
+        no_token.write_text(
+            json.dumps(
+                {k: v for k, v in VALID_LOCAL_CONFIG.items() if k != "remote_agent_token"},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
         with mock.patch.object(
             remote_ctl, "RemoteAgentClient", side_effect=AssertionError("缺少令牌时不应创建客户端")
         ), mock.patch.dict(os.environ, {}, clear=True):
             stdout = io.StringIO()
             stderr = io.StringIO()
             with redirect_stdout(stdout), redirect_stderr(stderr):
-                code = remote_ctl.main(["--url", "http://127.0.0.1:8765", "ping"])
+                code = remote_ctl.main(
+                    ["--url", "http://127.0.0.1:8765", "--config", str(no_token), "ping"]
+                )
         self.assertEqual(code, 1)
-        self.assertIn("DFMAA_AGENT_TOKEN", stderr.getvalue())
+        self.assertIn("remote_agent_token", stderr.getvalue())
         self.assertEqual(stdout.getvalue(), "")
 
     def test_cli_start_prints_request_id_before_sending(self):
@@ -577,7 +594,15 @@ class RemoteCtlTests(unittest.TestCase):
             "logs_available": True,
         }
         code, out, err = self._run(
-            ["--url", "http://127.0.0.1:8765", "logs", "--tail", "5"]
+            [
+                "--url",
+                "http://127.0.0.1:8765",
+                "--config",
+                str(self.config_path),
+                "logs",
+                "--tail",
+                "5",
+            ]
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(out, "hello\n世界\n")
@@ -592,6 +617,8 @@ class RemoteCtlTests(unittest.TestCase):
                 "https://agent.example:8765",
                 "--fingerprint",
                 "sha256:" + fingerprint.lower(),
+                "--config",
+                str(self.config_path),
                 "ping",
             ]
         )

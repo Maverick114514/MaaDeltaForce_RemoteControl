@@ -1,5 +1,7 @@
 # 本地模式启动/退出与远端 Agent 接管 Implementation Plan
 
+> **实施后说明：** 最终实现已放弃自动配对，并将访问令牌改为连接配置字段 `remote_agent_token`（远端 `user_config.yaml`、本地 `gui_settings.json`、CLI `--config` 指定的配置文件、Android 连接配置）。下文任务描述中的环境变量 `DFMAA_AGENT_TOKEN` 或配对流程仅作为历史计划背景。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 一是完善本地游戏客户端模式（`--controller native`）下由外层循环负责启动三角洲行动、长等待时安全退出、到点重新启动并继续原任务；二是增加远端 Agent 模式，本地项目通过内网穿透/组网向远端电脑上的本项目 Agent 发送受控指令包，由远端 Agent 以同一套本地模式执行并回报启动错误与是否真正开始运行，本地 GUI 只显示启动结果/错误，不再依赖远程桌面软件窗口截图。

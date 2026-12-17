@@ -11,6 +11,7 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     LineEdit,
+    PasswordLineEdit,
     PushButton,
     ScrollArea,
     SettingCardGroup,
@@ -245,10 +246,13 @@ class SettingsPage(ScrollArea):
 
         c_remote_token = SettingsRowCard(
             "远端 Agent 令牌",
-            "只从启动 GUI 的环境变量 DFMAA_AGENT_TOKEN 读取（至少 24 个字符），不保存在设置文件，也不在界面显示",
+            "保存在本机连接配置（gui_settings.json）；需与远端 Agent 的 user_config.yaml 中 remote_agent_token 一致（至少 24 个字符）",
             container,
         )
-        c_remote_token.add_control(CaptionLabel("环境变量 DFMAA_AGENT_TOKEN", c_remote_token))
+        self.edit_remote_token = PasswordLineEdit(c_remote_token)
+        self.edit_remote_token.setPlaceholderText("输入远端 Agent 令牌（至少 24 位）")
+        self.edit_remote_token.setMinimumWidth(320)
+        c_remote_token.add_control(self.edit_remote_token)
         grp_remote.addSettingCard(c_remote_token)
         self._cards.append(c_remote_token)
 
@@ -391,6 +395,7 @@ class SettingsPage(ScrollArea):
                 str(gs.get("remote_agent_fingerprint") or "")
             )
             self.edit_remote_ca.setText(str(gs.get("remote_agent_ca_file") or ""))
+            self.edit_remote_token.setText(str(gs.get("remote_agent_token") or ""))
             self._update_remote_controls_enabled()
 
             self.edit_local_launcher.setText(str(ucfg.get("local_launcher_path") or ""))
@@ -429,6 +434,8 @@ class SettingsPage(ScrollArea):
         self.edit_remote_fingerprint.editingFinished.connect(self._flush_remote_gui_settings)
         self.edit_remote_ca.textChanged.connect(self._schedule_remote_save)
         self.edit_remote_ca.editingFinished.connect(self._flush_remote_gui_settings)
+        self.edit_remote_token.textChanged.connect(self._schedule_remote_save)
+        self.edit_remote_token.editingFinished.connect(self._flush_remote_gui_settings)
         self.btn_browse_remote_ca.clicked.connect(self._browse_remote_ca)
         self.btn_test_remote.clicked.connect(self._test_remote_connection)
 
@@ -482,6 +489,7 @@ class SettingsPage(ScrollArea):
         self.edit_remote_url.setEnabled(remote)
         self.edit_remote_fingerprint.setEnabled(remote)
         self.edit_remote_ca.setEnabled(remote)
+        self.edit_remote_token.setEnabled(remote)
         self.btn_browse_remote_ca.setEnabled(remote)
         self.btn_test_remote.setEnabled(remote and self._remote_test_worker is None)
         if not remote:
@@ -513,6 +521,7 @@ class SettingsPage(ScrollArea):
                 "remote_agent_url": self.edit_remote_url.text().strip(),
                 "remote_agent_fingerprint": self.edit_remote_fingerprint.text().strip(),
                 "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
+                "remote_agent_token": self.edit_remote_token.text().strip(),
             }
         )
         self._mark_saved()
@@ -528,6 +537,7 @@ class SettingsPage(ScrollArea):
                 "remote_agent_url": self.edit_remote_url.text().strip(),
                 "remote_agent_fingerprint": self.edit_remote_fingerprint.text().strip(),
                 "remote_agent_ca_file": self.edit_remote_ca.text().strip(),
+                "remote_agent_token": self.edit_remote_token.text().strip(),
             }
         )
         worker = RemoteConnectivityWorker(settings, parent=self)

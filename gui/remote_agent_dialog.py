@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import secrets
 from pathlib import Path
 from typing import Any
@@ -501,21 +500,18 @@ class RemoteAgentDialog(QDialog):
         token_layout.setContentsMargins(0, 0, 0, 0)
         token_layout.setSpacing(6)
         self.edit_token = PasswordLineEdit(token_box)
-        self.edit_token.setPlaceholderText("输入 DFMAA_AGENT_TOKEN（至少 24 位）")
-        self.edit_token.setMinimumWidth(130)
-        self.edit_token.setMaximumWidth(180)
+        self.edit_token.setPlaceholderText("输入远端 Agent 令牌（至少 24 位）")
+        self.edit_token.setMinimumWidth(180)
+        self.edit_token.setMaximumWidth(240)
         self.btn_generate_token = PushButton(FluentIcon.SYNC, "随机生成", token_box)
         self.btn_generate_token.setToolTip("生成 43 位随机令牌并填入输入框")
         self.btn_generate_token.clicked.connect(self._generate_token_clicked)
-        self.btn_apply_token = PushButton("应用令牌", token_box)
-        self.btn_apply_token.clicked.connect(lambda: self._apply_token_clicked())
         token_layout.addWidget(self.edit_token)
         token_layout.addWidget(self.btn_generate_token)
-        token_layout.addWidget(self.btn_apply_token)
         form.addWidget(
             self._row(
                 "远端令牌",
-                "与远端 Agent 的 DFMAA_AGENT_TOKEN 相同；只写入当前进程环境变量，不保存到磁盘。",
+                "保存在本机连接配置（gui_settings.json）；需与远端 Agent 的 remote_agent_token 一致。",
                 token_box,
                 content,
             )
@@ -869,6 +865,7 @@ class RemoteAgentDialog(QDialog):
             str(settings.get("remote_agent_fingerprint", "") or "")
         )
         self.edit_ca.setText(str(settings.get("remote_agent_ca_file", "") or ""))
+        self.edit_token.setText(str(settings.get("remote_agent_token", "") or ""))
 
         plan_mode = str(settings.get("plan_mode", "profit"))
         self.combo_plan.setCurrentIndex(0 if plan_mode == "profit" else 1)
@@ -903,8 +900,10 @@ class RemoteAgentDialog(QDialog):
             edit.setPlainText(format_queue_text(raw(dep)))
 
     def _connect_signals(self) -> None:
-        for edit in (self.edit_url, self.edit_fingerprint, self.edit_ca, self.edit_token):
+        for edit in (self.edit_url, self.edit_fingerprint, self.edit_ca):
             edit.textChanged.connect(self._mark_connection_dirty)
+        self.edit_token.textChanged.connect(self._mark_connection_dirty)
+        self.edit_token.textChanged.connect(self._refresh_token_status)
 
         for combo in (self.combo_task, self.combo_plan, self.combo_env, self.combo_level):
             combo.currentIndexChanged.connect(self._on_task_choice_changed)
@@ -932,44 +931,29 @@ class RemoteAgentDialog(QDialog):
     # ---------- 令牌 / 连通性 ----------
 
     def _refresh_token_status(self) -> None:
-        token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip()
+        token = self.edit_token.text().strip()
+        settings = getattr(self.state, "gui_settings", {}) or {}
+        saved = str(settings.get("remote_agent_token", "") or "").strip()
         if not token:
-            text, color = "当前进程未设置 DFMAA_AGENT_TOKEN", self._warning_text_color()
+            text, color = (
+                "尚未填写远端 Agent 令牌，请填写后保存连接设置",
+                self._warning_text_color(),
+            )
         elif len(token) < 24:
-            text, color = "当前进程令牌长度不足 24 位", self._error_text_color()
+            text, color = "令牌长度不足 24 位", self._error_text_color()
+        elif token == saved:
+            text, color = "令牌已保存在本机连接配置中（不显示内容）", self._success_text_color()
         else:
-            text, color = "当前进程已设置令牌（不显示内容）", self._success_text_color()
+            text, color = "令牌已填写，点击「保存连接设置」后保存", self._warning_text_color()
         self.token_status_lbl.setText(text)
         self.token_status_lbl.setStyleSheet(f"color: {color};")
-
-    def apply_pending_token(self) -> bool:
-        raw = self.edit_token.text().strip()
-        if not raw:
-            return True
-        if len(raw) < 24:
-            self._set_notice("远端令牌至少需要 24 个字符，未应用。", True)
-            return False
-        os.environ["DFMAA_AGENT_TOKEN"] = raw
-        self.edit_token.blockSignals(True)
-        self.edit_token.clear()
-        self.edit_token.blockSignals(False)
-        self._refresh_token_status()
-        self._set_notice("令牌已应用到当前进程环境变量（不会写入配置文件或日志）。")
-        return True
 
     def _generate_token_clicked(self) -> None:
         self.edit_token.setText(generate_remote_token())
         self._set_notice(
-            "已生成随机令牌并填入输入框。点击「应用令牌」或「启动远端任务」后生效；"
-            "还需在远端 Agent 机器上设置同一个 DFMAA_AGENT_TOKEN。"
+            "已生成随机令牌并填入输入框。点击「保存连接设置」后生效；"
+            "还需在远端 Agent 的 user_config.yaml 中设置同一个 remote_agent_token。"
         )
-
-    def _apply_token_clicked(self) -> None:
-        raw = self.edit_token.text().strip()
-        if not raw:
-            self._set_notice("请先在令牌输入框填写至少 24 位令牌。", True)
-            return
-        self.apply_pending_token()
 
     def _browse_ca(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1146,20 +1130,23 @@ class RemoteAgentDialog(QDialog):
 
     def _save_connection_fields(self) -> dict[str, Any]:
         url, ca, fp = self._validated_connection_fields()
+        token = self.edit_token.text().strip()
+        if token and len(token) < 24:
+            raise ValueError("远端 Agent 令牌长度至少需要 24 个字符")
         if self.edit_fingerprint.text().strip() != fp:
             self.edit_fingerprint.setText(fp)
         updates = self._connection_updates(url, ca, fp)
+        updates["remote_agent_token"] = token
         self.state.save_gui_settings(updates)
         self._mark_connection_saved()
+        self._refresh_token_status()
         return updates
 
     def _on_save_connection_clicked(self) -> None:
         self.save_connection_settings()
 
     def save_connection_settings(self) -> bool:
-        """校验并保存 URL/证书指纹/CA 到本机，切换到远端模式；令牌只应用到当前进程。"""
-        if not self.apply_pending_token():
-            return False
+        """校验并保存 URL/证书指纹/CA/令牌到本机，切换到远端模式。"""
         try:
             updates = self._save_connection_fields()
         except ValueError as exc:
@@ -1173,7 +1160,7 @@ class RemoteAgentDialog(QDialog):
         ca = str(updates.get("remote_agent_ca_file") or "")
         fp = str(updates.get("remote_agent_fingerprint") or "")
         missing_ca = bool(ca and not Path(ca).is_file())
-        token = os.environ.get("DFMAA_AGENT_TOKEN", "").strip()
+        token = str(updates.get("remote_agent_token") or "")
         if missing_ca:
             self._set_notice(
                 f"连接设置已保存，但根证书文件不存在：{ca}。连通性测试与启动可能失败。",
@@ -1187,12 +1174,7 @@ class RemoteAgentDialog(QDialog):
             )
         elif not token:
             self._set_notice(
-                "连接设置已保存到本机。当前进程尚未设置 DFMAA_AGENT_TOKEN，启动前请应用令牌。",
-                warning=True,
-            )
-        elif len(token) < 24:
-            self._set_notice(
-                "连接设置已保存到本机，但当前进程令牌长度不足 24 位。",
+                "连接设置已保存到本机。尚未填写远端 Agent 令牌，启动前请填写并保存连接设置。",
                 warning=True,
             )
         else:
@@ -1201,8 +1183,6 @@ class RemoteAgentDialog(QDialog):
 
     def _test_connection(self) -> None:
         if self._test_worker is not None and self._test_worker.isRunning():
-            return
-        if not self.apply_pending_token():
             return
         try:
             self._save_connection_fields()
@@ -1333,18 +1313,24 @@ class RemoteAgentDialog(QDialog):
             self._set_notice("当前有任务正在运行，请等待完成或先停止本机任务。", True)
             self._refresh_start_button()
             return
-        if not self.apply_pending_token():
-            return
         try:
             url, ca, fp = self._validated_connection_fields()
         except ValueError as exc:
             self._set_notice(str(exc), True)
+            return
+        token = self.edit_token.text().strip()
+        if not token:
+            self._set_notice("请先填写远端 Agent 令牌并保存连接设置。", True)
+            return
+        if len(token) < 24:
+            self._set_notice("远端 Agent 令牌长度至少需要 24 个字符。", True)
             return
         task_config = self._collect_task_config()
         if task_config is None:
             return
         gui_updates = {
             **self._connection_updates(url, ca, fp),
+            "remote_agent_token": token,
             **self._task_updates(),
         }
         try:

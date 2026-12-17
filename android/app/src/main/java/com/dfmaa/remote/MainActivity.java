@@ -337,8 +337,8 @@ public class MainActivity extends Activity {
     private void updateTokenState() {
         String stored = AppStore.getToken(this);
         if (stored.isEmpty()) {
-            tvTokenState.setText("尚未保存令牌。随机生成后需在远端 Agent 设置同一个 DFMAA_AGENT_TOKEN。");
-            editToken.setHint("DFMAA_AGENT_TOKEN");
+            tvTokenState.setText("尚未保存令牌。请填写与远端 Agent 的 remote_agent_token 相同的令牌。");
+            editToken.setHint("远端 Agent 令牌（至少 24 位）");
         } else {
             tvTokenState.setText("已保存令牌（" + stored.length() + " 个字符）。输入新令牌可替换；随机生成后需保存或启动任务才会覆盖。");
             editToken.setHint("已保存令牌；输入新令牌可替换");
@@ -352,7 +352,7 @@ public class MainActivity extends Activity {
         editToken.setText(token);
         tokenVisible = true;
         applyTokenTransformation();
-        showToast("已生成令牌。请保存连接，并在远端 Agent 设置同一个 DFMAA_AGENT_TOKEN。");
+        showToast("已生成令牌。请保存连接，并在远端 user_config.yaml 中设置同一个 remote_agent_token。");
     }
 
     private ConnectionConfig collectConnection(boolean saveAndClearToken) {

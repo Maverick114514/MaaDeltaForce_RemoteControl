@@ -39,7 +39,7 @@
 
 ## 安全说明
 
-- 令牌至少 24 个字符；App 内可随机生成 43 位 URL 安全令牌，需要在远端 Agent 机器上设置同一个 `DFMAA_AGENT_TOKEN`。
+- 令牌至少 24 个字符；App 内可随机生成 43 位 URL 安全令牌，需要在远端 Agent 的 `user_config.yaml` 中设置同一个 `remote_agent_token`。
 - 令牌使用 Android Keystore 中的 AES-256-GCM 密钥加密后保存在应用私有 SharedPreferences 中，不写入日志或界面回执；应用禁止系统备份（`allowBackup=false`）。
 - URL 只允许 `http` / `https`，不能包含用户名密码、查询参数或片段。**非回环地址必须使用 HTTPS**；`http` 仅允许 `localhost`、`127.0.0.1`、`::1`（例如配合 `adb reverse` 或本机隧道）。推荐用 Tailscale HTTPS 或远端 Agent 自带 TLS 访问。
 - 自签名证书（推荐）：首次连接点击“读取并核对”，App 只进行不发送令牌/HTTP 请求的 TLS 握手读取证书 SHA-256 指纹，弹窗显示 URL、指纹及与已保存指纹的差异；确认后保存并固定该证书（之后只信任该指纹对应的证书，不依赖域名/CA）。远端更换证书后会连接失败并提示“证书指纹不匹配”，需重新核对。
@@ -54,7 +54,7 @@
 
 ## 操作流程
 
-1. 在远端电脑按根目录 [README](../README.md) 的“远端 Agent（指令包）”章节启动 `remote_agent.py`，并设置 `DFMAA_AGENT_TOKEN`。
+1. 在远端电脑按根目录 [README](../README.md) 的“远端 Agent（指令包）”章节启动 `remote_agent.py`，并在 `user_config.yaml` 中设置 `remote_agent_token`。
 2. 打开 App → “连接”页填写 URL 与同一个令牌；首次连接自签 Agent 时点击“读取并核对”，对照 Agent 启动日志确认指纹后保存（也可导入 CA）→ “保存连接” → “测试连接”。
 3. “任务”页选择任务类型并编辑配置 → “保存任务配置”。
 4. “控制”页点击“启动远端任务”，等待回执显示“任务已启动”和状态卡显示“运行中”。

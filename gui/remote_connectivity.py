@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
@@ -46,7 +45,7 @@ def _failure(
     raw = _redact(message, token)
     lower = raw.lower()
     if code in ("unauthorized", "http_401"):
-        text = "认证失败：DFMAA_AGENT_TOKEN 被远端拒绝，请检查令牌是否与远端 Agent 一致"
+        text = "认证失败：远端 Agent 拒绝了令牌，请检查连接设置中的令牌是否与远端一致"
     elif code in ("forbidden", "http_403"):
         text = "认证失败：当前令牌无权访问远端 Agent"
     elif code == "client_config_error":
@@ -78,7 +77,6 @@ def _failure(
 def test_remote_connection(
     gui_settings: Mapping[str, Any],
     *,
-    env: Mapping[str, str] | None = None,
     client_factory: Callable[..., Any] | None = None,
 ) -> RemoteConnectivityResult:
     """向远端 Agent 发送 ping，验证地址、TLS、令牌和 Agent 状态。
@@ -87,13 +85,12 @@ def test_remote_connection(
     ok=False 的结果，调用方无需再捕获异常。
     """
     settings = gui_settings if isinstance(gui_settings, Mapping) else {}
-    env_map: Mapping[str, str] = os.environ if env is None else env
-    raw_token = env_map.get("DFMAA_AGENT_TOKEN")
+    raw_token = settings.get("remote_agent_token")
     token = raw_token.strip() if isinstance(raw_token, str) else ""
     started = time.perf_counter()
     try:
         factory = create_remote_client if client_factory is None else client_factory
-        client = factory(settings, env=env_map)
+        client = factory(settings)
         info = client.ping()
     except RemoteAgentError as exc:
         return _failure(
@@ -157,13 +154,11 @@ class RemoteConnectivityWorker(QThread):
         self,
         gui_settings: Mapping[str, Any],
         *,
-        env: Mapping[str, str] | None = None,
         client_factory: Callable[..., Any] | None = None,
         parent: Any = None,
     ) -> None:
         super().__init__(parent)
         self._settings = dict(gui_settings) if isinstance(gui_settings, Mapping) else {}
-        self._env = dict(env) if env is not None else None
         self._client_factory = client_factory
 
     def run(self) -> None:
@@ -171,12 +166,10 @@ class RemoteConnectivityWorker(QThread):
         try:
             result = test_remote_connection(
                 self._settings,
-                env=self._env,
                 client_factory=self._client_factory,
             )
         except Exception as exc:  # 兜底，保证按钮状态一定恢复
-            env_map = os.environ if self._env is None else self._env
-            raw_token = env_map.get("DFMAA_AGENT_TOKEN")
+            raw_token = self._settings.get("remote_agent_token")
             token = raw_token.strip() if isinstance(raw_token, str) else ""
             result = RemoteConnectivityResult(
                 ok=False,

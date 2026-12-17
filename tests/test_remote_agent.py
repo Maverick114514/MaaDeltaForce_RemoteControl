@@ -673,28 +673,21 @@ class HttpServerTests(unittest.TestCase):
 
 
 class EntrypointTests(unittest.TestCase):
-    def test_main_refuses_missing_or_short_token(self):
+    def test_main_refuses_missing_or_short_token_in_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / "user_config.yaml"
-            config_path.write_text(
-                yaml.safe_dump(
-                    {
+            for token in (None, "", "short"):
+                with self.subTest(token=token):
+                    data = {
                         "remote_agent_host": "127.0.0.1",
                         "remote_agent_port": 8765,
                         "remote_agent_tls_cert": "",
                         "remote_agent_tls_key": "",
                     }
-                ),
-                encoding="utf-8",
-            )
-            for token in (None, "", "short"):
-                with self.subTest(token=token):
-                    env = dict(os.environ)
-                    if token is None:
-                        env.pop("DFMAA_AGENT_TOKEN", None)
-                    else:
-                        env["DFMAA_AGENT_TOKEN"] = token
-                    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    if token is not None:
+                        data["remote_agent_token"] = token
+                    config_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+                    with mock.patch.object(
                         remote_agent_module,
                         "RemoteAgentServer",
                         side_effect=AssertionError("不应创建监听服务"),
@@ -711,9 +704,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_main_refuses_missing_config_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ)
-            env["DFMAA_AGENT_TOKEN"] = TOKEN
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            with mock.patch.object(
                 remote_agent_module,
                 "RemoteAgentServer",
                 side_effect=AssertionError("不应创建监听服务"),
@@ -736,6 +727,7 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
             "remote_agent_port": 8765,
             "remote_agent_tls_cert": "",
             "remote_agent_tls_key": "",
+            "remote_agent_token": TOKEN,
         }
         data.update(overrides)
         path = Path(tmp) / "user_config.yaml"
@@ -762,9 +754,7 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
             config_path = self._config(tmp, remote_agent_host="0.0.0.0")
             state_dir = Path(tmp) / "state"
             stdout = io.StringIO()
-            env = dict(os.environ)
-            env["DFMAA_AGENT_TOKEN"] = TOKEN
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            with mock.patch.object(
                 remote_agent_module, "RemoteAgentServer", FakeServer
             ), redirect_stdout(stdout):
                 code = remote_agent_entry.main(
@@ -803,9 +793,7 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
             config_path = self._config(tmp)
             state_dir = Path(tmp) / "state"
             stdout = io.StringIO()
-            env = dict(os.environ)
-            env["DFMAA_AGENT_TOKEN"] = TOKEN
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            with mock.patch.object(
                 remote_agent_module, "RemoteAgentServer", FakeServer
             ), redirect_stdout(stdout):
                 code = remote_agent_entry.main(
@@ -823,9 +811,7 @@ class EntrypointAutoCertificateTests(unittest.TestCase):
     def test_main_refuses_partial_custom_certificate(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = self._config(tmp, remote_agent_tls_cert="cert.pem")
-            env = dict(os.environ)
-            env["DFMAA_AGENT_TOKEN"] = TOKEN
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            with mock.patch.object(
                 remote_agent_module,
                 "RemoteAgentServer",
                 side_effect=AssertionError("不应创建监听服务"),
