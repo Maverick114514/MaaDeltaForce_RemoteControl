@@ -8,6 +8,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -95,6 +96,9 @@ def plan_lifecycle(
 
 
 def install_stop_signal_handlers(on_stop: Callable[[], None]) -> None:
+    if threading.current_thread() is not threading.main_thread():
+        return
+
     def _handler(_signum: int, _frame: Any) -> None:
         on_stop()
 
@@ -105,6 +109,22 @@ def install_stop_signal_handlers(on_stop: Callable[[], None]) -> None:
                 signal.signal(sig_obj, _handler)
             except Exception:
                 pass
+
+
+def make_runner_stop_callback(
+    set_stop_requested: Callable[[], None],
+    get_tasker: Callable[[], Any | None],
+) -> Callable[[], None]:
+    def _callback() -> None:
+        set_stop_requested()
+        tasker_obj = get_tasker()
+        if tasker_obj is not None:
+            try:
+                tasker_obj.post_stop()
+            except Exception as exc:
+                print(f"[Runner] ⚠️ 请求停止当前任务失败: {exc}")
+
+    return _callback
 
 
 class StaticImageController(CustomController):
@@ -483,12 +503,15 @@ def main() -> int:
     print(f"[Runner][{args.env.upper()}] 资源加载完成，已加载节点数: {len(resource.node_list)}")
 
     stop_requested = False
+    tasker: Tasker | None = None
 
-    def _request_stop() -> None:
+    def _set_stop_requested() -> None:
         nonlocal stop_requested
         stop_requested = True
 
-    install_stop_signal_handlers(_request_stop)
+    install_stop_signal_handlers(
+        make_runner_stop_callback(_set_stop_requested, lambda: tasker)
+    )
 
     local_game: LocalGameSession | None = None
     if plan.local_auto_launch:
@@ -508,14 +531,14 @@ def main() -> int:
             return None
         return int(local_game.current.hwnd)
 
-    def _connect_and_bind(tasker_obj: Tasker, *, max_attempts: int = 1) -> Any:
+    def _connect_and_bind(tasker_obj: Tasker | None, *, max_attempts: int = 1) -> Any:
         last_exc: Exception | None = None
         for attempt in range(1, max(1, int(max_attempts)) + 1):
             try:
                 ctrl_obj = _connect_controller_with_checks(
                     args, native_hwnd=_current_local_hwnd()
                 )
-                if not tasker_obj.bind(resource, ctrl_obj):
+                if tasker_obj is None or not tasker_obj.bind(resource, ctrl_obj):
                     raise RuntimeError("Tasker 绑定 Resource/Controller 失败")
                 return ctrl_obj
             except Exception as exc:
