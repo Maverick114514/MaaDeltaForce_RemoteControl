@@ -413,7 +413,7 @@ def copy_project_files(stage_dir: Path, version: str) -> None:
         "3. 登录完成后即可在主界面点击「启动无人值守循环」或「单次收菜并制造」。\n"
         "4. 若遇到仓库空间不足，程序将按安全方案 A 跳过满仓制造台并提醒人工清仓（绝不自动售卖物资）。\n"
         "5. 如部分老旧 Win10 系统提示缺少 WebView2，请从微软官网安装 Edge WebView2 Evergreen 运行时。\n"
-        "6. 本地客户端模式（native）推荐以管理员身份运行；请在 user_config.yaml 中填写 local_game_exe_path 与 local_launcher_path。\n"
+        "6. 双击 DeltaForceMaa.exe 时 Windows 会强制弹出 UAC 请求管理员权限；本地客户端模式请在 user_config.yaml 中填写 local_game_exe_path 与 local_launcher_path。\n"
         "7. 远端 Agent 模式：在远端 user_config.yaml 中填写 remote_agent_token（至少 24 个字符）后运行 runtime\\python.exe remote_agent.py；\n"
         "   本地 GUI 的远端连接设置中填写同一个令牌。命令行控制使用 runtime\\python.exe remote_ctl.py --config user_config.yaml ...。\n",
         encoding="utf-8",

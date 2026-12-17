@@ -37,6 +37,11 @@ def run_ci_checks() -> int:
         json.loads((PROJECT_ROOT / rel).read_text(encoding="utf-8"))
     print(f"[CI] JSON validation passed ({len(pipeline_files)} pipelines + 4 manifests)")
 
+    launcher_manifest = (PROJECT_ROOT / "tools" / "launcher" / "launcher.manifest").read_text(encoding="utf-8")
+    assert 'level="requireAdministrator"' in launcher_manifest, "Launcher manifest must require administrator"
+    assert 'level="asInvoker"' not in launcher_manifest, "Launcher manifest must not use asInvoker"
+    print("[CI] Launcher manifest requires administrator")
+
     # 3. Validate YAML configs & core helpers
     from agent.craft_service import (
         best_match_item,
