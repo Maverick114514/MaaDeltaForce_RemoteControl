@@ -7,7 +7,9 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -171,7 +173,7 @@ public class MainActivity extends Activity {
             if (destroyed) {
                 return;
             }
-            if (currentTab == TAB_LOGS && swLogsAuto.isChecked() && isConfigured()) {
+            if (currentTab == TAB_LOGS && swLogsAuto.isChecked() && connected) {
                 boolean forceFull = logNextSeq == null || logJobId == null
                         || (currentJobId != null && !currentJobId.equals(logJobId));
                 loadLogs(forceFull, forceFull ? 500 : 200, false);
@@ -210,7 +212,7 @@ public class MainActivity extends Activity {
         updateButtons();
         updateIdleTopStatus();
         showTab(TAB_CONTROL);
-        refreshStatus(false);
+        setConnResult("请先保存连接配置，再点击「建立连接」同步远端状态；连接本身不会启动任务。", R.color.muted);
     }
 
     private void bindViews() {
@@ -318,11 +320,53 @@ public class MainActivity extends Activity {
         btnSaveConnection.setOnClickListener(v -> {
             ConnectionConfig cfg = collectConnection(true);
             if (cfg != null) {
-                setConnResult("连接配置已保存。", R.color.green);
-                updateButtons();
+                invalidateConnection("连接配置已保存。请点击「建立连接」同步远端状态。");
             }
         });
         btnTestConnection.setOnClickListener(v -> testConnection());
+
+        TextWatcher connectionWatcher = new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (connected || busyKnown || statusPolling || currentJob != null) {
+                    invalidateConnection("连接配置已修改，请重新点击「建立连接」。");
+                }
+            }
+        };
+        editUrl.addTextChangedListener(connectionWatcher);
+        editCa.addTextChangedListener(connectionWatcher);
+        editFingerprint.addTextChangedListener(connectionWatcher);
+        editToken.addTextChangedListener(connectionWatcher);
+    }
+
+    private void invalidateConnection(String message) {
+        boolean hadState = connected || busyKnown || statusPolling || currentJob != null;
+        statusPolling = false;
+        mainHandler.removeCallbacks(statusPollRunnable);
+        mainHandler.removeCallbacks(logPollRunnable);
+        connected = false;
+        busyKnown = false;
+        currentRunState = "idle";
+        currentJob = null;
+        currentJobId = null;
+        lastStatusFailure = null;
+        if (!message.isEmpty()) {
+            setConnResult(message, R.color.muted);
+        }
+        if (hadState || !message.isEmpty()) {
+            updateRemoteStateCard();
+            updateLogSpinner();
+        }
+        updateButtons();
+        updateIdleTopStatus();
     }
 
     private void applyTokenTransformation() {
@@ -340,7 +384,7 @@ public class MainActivity extends Activity {
             tvTokenState.setText("尚未保存令牌。请填写与远端 Agent 的 remote_agent_token 相同的令牌。");
             editToken.setHint("远端 Agent 令牌（至少 24 位）");
         } else {
-            tvTokenState.setText("已保存令牌（" + stored.length() + " 个字符）。输入新令牌可替换；随机生成后需保存或启动任务才会覆盖。");
+            tvTokenState.setText("已保存令牌（" + stored.length() + " 个字符）。输入新令牌可替换；随机生成后需保存连接才会覆盖。");
             editToken.setHint("已保存令牌；输入新令牌可替换");
         }
     }
@@ -459,35 +503,78 @@ public class MainActivity extends Activity {
         if (testInFlight) {
             return;
         }
-        ConnectionConfig cfg = collectConnection(false);
+        ConnectionConfig cfg = collectConnection(true);
         if (cfg == null) {
             return;
         }
+        invalidateConnection("");
         testInFlight = true;
         updateButtons();
-        setConnResult("正在连接远端 Agent…", R.color.muted);
+        setTopStatus("连接中…", R.color.amber);
+        setConnResult("正在建立连接并同步远端状态（不会启动任务）…", R.color.muted);
         runIo(() -> AgentApi.ping(cfg.url, cfg.token, cfg.caFile, cfg.fingerprint), new Done<JSONObject>() {
             @Override
-            public void ok(JSONObject result) {
-                testInFlight = false;
-                connected = true;
-                setTopStatus("已连接", R.color.green);
-                String device = result.optString("device_name", "未知设备");
-                String state = result.optString("state", "unknown");
-                boolean busy = result.optBoolean("busy", false);
-                setConnResult("连接成功：设备 " + device + " · 状态 "
-                        + stateLabel(state, true) + (busy ? "（忙碌）" : "（空闲）"), R.color.green);
-                updateButtons();
+            public void ok(JSONObject pingResult) {
+                final String device = pingResult.optString("device_name", "未知设备");
+                runIo(() -> AgentApi.getStatus(cfg.url, cfg.token, cfg.caFile, cfg.fingerprint),
+                        new Done<JSONObject>() {
+                            @Override
+                            public void ok(JSONObject statusResult) {
+                                testInFlight = false;
+                                connected = true;
+                                applyStatus(statusResult);
+                                String state = currentRunState;
+                                boolean started = currentJob != null && currentJob.optBoolean("started", false);
+                                String stateText = stateLabel(state, started);
+                                if (busyKnown) {
+                                    setTopStatus("已连接 · 运行中", R.color.amber);
+                                    setConnResult("已连接：设备 " + device + " · 远端状态：" + stateText
+                                            + "。已同步当前任务并禁用启动，避免重复下发；可查看日志或停止任务。",
+                                            R.color.green);
+                                    appendReceipt("已建立连接并同步远端状态：任务运行中（已禁用启动，避免重复下发）。");
+                                } else {
+                                    setTopStatus("已连接", R.color.green);
+                                    setConnResult("已连接：设备 " + device + " · 远端状态：" + stateText
+                                            + "。远端空闲，可以启动任务。", R.color.green);
+                                    appendReceipt("已建立连接并同步远端状态：远端空闲，可以启动任务。");
+                                }
+                                updateButtons();
+                            }
+
+                            @Override
+                            public void fail(AgentApi.ApiException error) {
+                                finishConnectFailure(error);
+                            }
+                        });
             }
 
             @Override
             public void fail(AgentApi.ApiException error) {
-                testInFlight = false;
-                setConnResult("连接失败：" + error.display(), R.color.red);
-                applyTopError(error);
-                updateButtons();
+                finishConnectFailure(error);
             }
         });
+    }
+
+    private void finishConnectFailure(AgentApi.ApiException error) {
+        testInFlight = false;
+        connected = false;
+        busyKnown = false;
+        statusPolling = false;
+        currentRunState = "idle";
+        currentJob = null;
+        currentJobId = null;
+        mainHandler.removeCallbacks(statusPollRunnable);
+        mainHandler.removeCallbacks(logPollRunnable);
+        applyTopError(error);
+        if (!"network_error".equals(error.code) && !"tls_error".equals(error.code)
+                && !"tls_config_error".equals(error.code) && !"unauthorized".equals(error.code)) {
+            setTopStatus("连接失败", R.color.red);
+        }
+        setConnResult("建立连接失败：" + error.display(), R.color.red);
+        appendReceipt("建立连接失败：" + error.display());
+        updateRemoteStateCard();
+        updateLogSpinner();
+        updateButtons();
     }
 
     private void fetchFingerprint() {
@@ -540,7 +627,7 @@ public class MainActivity extends Activity {
                         editCa.setText("");
                     }
                     setConnResult("已填入证书指纹" + (clearedCa ? "并清空 CA 栏（二选一）" : "")
-                            + "；请点击「保存连接」生效。", R.color.green);
+                            + "；请点击「保存连接」后生效。", R.color.green);
                 })
                 .setNegativeButton("取消", (dialog, which) -> {
                     btnFetchFingerprint.setEnabled(true);
@@ -592,7 +679,7 @@ public class MainActivity extends Activity {
             public void ok(String caName) {
                 editCa.setText(caName);
                 editFingerprint.setText("");
-                setConnResult("已导入 CA 证书并清空证书指纹（二选一），保存连接或启动任务后生效。", R.color.green);
+                setConnResult("已导入 CA 证书并清空证书指纹（二选一），保存连接后生效。", R.color.green);
             }
 
             @Override
@@ -856,9 +943,16 @@ public class MainActivity extends Activity {
             showToast("请先处理未确认的启动请求");
             return;
         }
-        ConnectionConfig cfg = collectConnection(true);
-        if (cfg == null) {
-            showTab(TAB_CONNECTION);
+        if (!connected) {
+            setConnResult("请先点击「建立连接」并同步远端状态，再启动远端任务。", R.color.amber);
+            appendReceipt("启动已拦截：尚未建立连接或连接配置已修改。");
+            updateButtons();
+            return;
+        }
+        if (busyKnown) {
+            appendReceipt("启动已拦截：远端当前有任务运行，不能重复下发任务。");
+            showToast("远端当前有任务运行，已禁用启动以避免重复下发");
+            updateButtons();
             return;
         }
         TaskInput input;
@@ -882,6 +976,7 @@ public class MainActivity extends Activity {
             appendReceipt(e.getMessage());
             return;
         }
+        ConnectionConfig cfg;
         try {
             cfg = savedConnectionConfig();
         } catch (AgentApi.ApiException e) {
@@ -905,6 +1000,13 @@ public class MainActivity extends Activity {
             return;
         }
         if (pendingId == null || pendingPayload == null) {
+            return;
+        }
+        if (!connected || busyKnown) {
+            setConnResult(!connected
+                    ? "请先点击「建立连接」同步远端状态，再重试启动请求。"
+                    : "远端当前有任务运行，不能重复下发启动请求。", R.color.amber);
+            updateButtons();
             return;
         }
         ConnectionConfig cfg;
@@ -936,7 +1038,7 @@ public class MainActivity extends Activity {
                     updatePendingUi();
                     updateButtons();
                     appendReceipt("已清除未确认的启动请求记录（未停止远端任务）。");
-                    if (isConfigured()) {
+                    if (connected) {
                         refreshStatus(false);
                     }
                 })
@@ -1004,7 +1106,7 @@ public class MainActivity extends Activity {
                 }
                 applyTopError(error);
                 updateButtons();
-                if ("job_conflict".equals(error.code) && isConfigured()) {
+                if ("job_conflict".equals(error.code) && connected) {
                     refreshStatus(false);
                 }
             }
@@ -1037,6 +1139,11 @@ public class MainActivity extends Activity {
 
     private void requestStop() {
         if (stopInFlight) {
+            return;
+        }
+        if (!connected) {
+            appendReceipt("停止已拦截：请先建立连接并同步远端状态。");
+            updateButtons();
             return;
         }
         ConnectionConfig cfg;
@@ -1087,6 +1194,13 @@ public class MainActivity extends Activity {
             if (!userInitiated && statusPolling) {
                 scheduleStatusPoll(500);
             }
+            return;
+        }
+        if (!connected) {
+            if (userInitiated) {
+                setConnResult("请先点击「建立连接」同步远端状态。", R.color.amber);
+            }
+            updateButtons();
             return;
         }
         ConnectionConfig cfg;
@@ -1289,6 +1403,10 @@ public class MainActivity extends Activity {
         if (logsInFlight) {
             return;
         }
+        if (!connected) {
+            setLogsMeta("请先点击「建立连接」同步远端状态后再读取日志。", R.color.amber);
+            return;
+        }
         ConnectionConfig cfg;
         try {
             cfg = savedConnectionConfig();
@@ -1410,7 +1528,7 @@ public class MainActivity extends Activity {
 
     private void scheduleLogPoll(long delay) {
         mainHandler.removeCallbacks(logPollRunnable);
-        if (!destroyed && currentTab == TAB_LOGS && swLogsAuto.isChecked() && isConfigured()) {
+        if (!destroyed && currentTab == TAB_LOGS && swLogsAuto.isChecked() && connected) {
             mainHandler.postDelayed(logPollRunnable, Math.max(0, delay));
         }
     }
@@ -1428,12 +1546,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (isConfigured()) {
+        if (connected && isConfigured()) {
             refreshStatus(false);
         } else {
             updateIdleTopStatus();
         }
-        if (currentTab == TAB_LOGS) {
+        if (currentTab == TAB_LOGS && connected) {
             scheduleLogPoll(0);
         }
     }
@@ -1499,18 +1617,30 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void setConnectionInputsEnabled(boolean enabled) {
+        editUrl.setEnabled(enabled);
+        editCa.setEnabled(enabled);
+        editFingerprint.setEnabled(enabled);
+        editToken.setEnabled(enabled);
+        btnPickCa.setEnabled(enabled);
+        btnFetchFingerprint.setEnabled(enabled);
+        btnGenerateToken.setEnabled(enabled);
+        btnToggleToken.setEnabled(enabled);
+    }
+
     private void updateButtons() {
         boolean hasPending = pendingId != null && pendingPayload != null;
-        btnStart.setEnabled(!startInFlight && !hasPending && !busyKnown);
-        btnStop.setEnabled(!stopInFlight && busyKnown);
-        btnRefresh.setEnabled(!statusInFlight);
-        btnRetryStart.setEnabled(!startInFlight && hasPending);
+        setConnectionInputsEnabled(!testInFlight && !startInFlight && !stopInFlight);
+        btnStart.setEnabled(connected && !startInFlight && !hasPending && !busyKnown);
+        btnStop.setEnabled(connected && !stopInFlight && busyKnown);
+        btnRefresh.setEnabled(connected && !statusInFlight);
+        btnRetryStart.setEnabled(connected && !busyKnown && !startInFlight && hasPending);
         btnAbandonStart.setEnabled(!startInFlight && hasPending);
         btnTestConnection.setEnabled(!testInFlight);
-        btnSaveConnection.setEnabled(true);
+        btnSaveConnection.setEnabled(!testInFlight && !startInFlight && !stopInFlight);
         btnSaveTask.setEnabled(true);
-        btnLogsRefresh.setEnabled(!logsInFlight);
-        btnLogsOlder.setEnabled(!logsInFlight);
+        btnLogsRefresh.setEnabled(connected && !logsInFlight);
+        btnLogsOlder.setEnabled(connected && !logsInFlight);
         btnLogsClear.setEnabled(true);
     }
 
@@ -1556,22 +1686,24 @@ public class MainActivity extends Activity {
     private void updateIdleTopStatus() {
         if (pendingId != null) {
             setTopStatus("待确认", R.color.amber);
-        } else if (busyKnown) {
-            setTopStatus("运行中", R.color.accent);
         } else if (!isConfigured()) {
             setTopStatus("未配置", R.color.muted);
+        } else if (!connected) {
+            setTopStatus("未连接", R.color.muted);
+        } else if (busyKnown) {
+            setTopStatus("已连接 · 运行中", R.color.amber);
         } else {
-            setTopStatus("已配置", R.color.muted);
+            setTopStatus("已连接", R.color.green);
         }
     }
 
     private void applyTopError(AgentApi.ApiException error) {
         if ("network_error".equals(error.code) || "tls_error".equals(error.code)
                 || "tls_config_error".equals(error.code)) {
-            connected = false;
+            invalidateConnection("");
             setTopStatus("连接失败", R.color.red);
         } else if ("unauthorized".equals(error.code)) {
-            connected = false;
+            invalidateConnection("");
             setTopStatus("认证失败", R.color.red);
         } else {
             setTopStatus("请求失败", R.color.red);

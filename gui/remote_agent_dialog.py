@@ -41,8 +41,8 @@ from agent.remote_client import RemoteAgentClient
 from agent.remote_protocol import DEFAULT_TASK_CONFIG, validate_task_config
 from agent.remote_tls import normalize_fingerprint
 from gui.remote_connectivity import (
+    RemoteConnectionWorker,
     RemoteConnectivityResult,
-    RemoteConnectivityWorker,
     RemoteFingerprintWorker,
 )
 from gui.theme import ACCENT_COLOR, badge_stylesheet, surface_palette
@@ -171,9 +171,12 @@ class RemoteAgentDialog(QDialog):
         self.setModal(True)
         self._dark = isDarkTheme()
         self._palette = surface_palette()
-        self._test_worker: RemoteConnectivityWorker | None = None
+        self._test_worker: RemoteConnectionWorker | None = None
         self._fingerprint_worker: RemoteFingerprintWorker | None = None
         self._closing = False
+        self._remote_connected = False
+        self._remote_busy = False
+        self._remote_job_summary = ""
         self._rendered_receipts_text = ""
         self._connection_dirty = False
         self._connection_saved = False
@@ -218,7 +221,7 @@ class RemoteAgentDialog(QDialog):
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(0, 10, 0, 14)
         footer_layout.setSpacing(10)
-        self.footer_hint = CaptionLabel("启动时会先保存当前连接与任务设置", footer)
+        self.footer_hint = CaptionLabel("需先「建立连接」同步远端状态，之后才能启动远端任务", footer)
         self.footer_hint.setStyleSheet(f"color: {self._palette['muted']};")
         self.yesButton = PrimaryPushButton(FluentIcon.PLAY, "启动远端任务", footer)
         self.cancelButton = PushButton("关闭", footer)
@@ -261,21 +264,21 @@ class RemoteAgentDialog(QDialog):
         title = SubtitleLabel("远端 Agent 控制台", self)
         title.setStyleSheet("font-size: 21px; font-weight: 600;")
         subtitle = CaptionLabel(
-            "通过受控指令包配置、测试并启动远端任务。URL / CA 与任务配置保存在本机，"
-            "令牌只应用到当前进程。",
+            "通过受控指令包配置并启动远端任务。URL / 证书指纹 / CA / 令牌与任务配置"
+            "保存在本机；建立连接只同步远端状态，不会发送任务数据。",
             self,
         )
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet(f"color: {self._palette['muted']};")
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
-        self.connection_badge = CaptionLabel("尚未测试", self)
+        self.connection_badge = CaptionLabel("未连接", self)
         self.connection_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.connection_badge.setMinimumWidth(86)
         header.addWidget(accent, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addLayout(title_box, 1)
         header.addWidget(self.connection_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._set_connection_badge("尚未测试", "idle")
+        self._set_connection_badge("未连接", "idle")
         return header
 
     def _build_sidebar(self) -> QWidget:
@@ -660,15 +663,24 @@ class RemoteAgentDialog(QDialog):
         row.setSpacing(8)
         self.conn_save_state_lbl = CaptionLabel("", bar)
         self.btn_save_connection = PrimaryPushButton(FluentIcon.SAVE, "保存连接设置", bar)
-        self.btn_test = PushButton(FluentIcon.CONNECT, "测试连通性", bar)
-        self.btn_save_connection.setToolTip("保存 URL、证书指纹/CA 到本机，并切换到远端模式；不会启动任务")
+        self.btn_test = PushButton(FluentIcon.CONNECT, "建立连接", bar)
+        self.btn_save_connection.setToolTip(
+            "只保存 URL、证书指纹/CA 与令牌到本机，并切换到远端模式；不会发送任务数据"
+        )
+        self.btn_test.setToolTip(
+            "校验并保存连接配置，然后依次 ping 与 get_status 同步远端状态；"
+            "不会发送任务数据或启动任务"
+        )
         self.btn_save_connection.clicked.connect(self._on_save_connection_clicked)
         self.btn_test.clicked.connect(self._test_connection)
         row.addWidget(self.conn_save_state_lbl, 1)
         row.addWidget(self.btn_test, 0)
         row.addWidget(self.btn_save_connection, 0)
         layout.addLayout(row)
-        self.test_lbl = CaptionLabel("尚未测试", bar)
+        self.test_lbl = CaptionLabel(
+            "未连接。填写连接设置后点击「建立连接」同步远端状态，之后才能启动远端任务。",
+            bar,
+        )
         self.test_lbl.setWordWrap(True)
         self.test_lbl.setStyleSheet(f"color: {self._palette['muted']};")
         layout.addWidget(self.test_lbl)
@@ -831,8 +843,21 @@ class RemoteAgentDialog(QDialog):
             return
         self._connection_dirty = True
         self._update_save_state_labels()
-        if self._connection_badge_kind in ("ok", "error", "testing"):
-            self._set_connection_badge("尚未测试", "idle")
+        if self._remote_connected or self._connection_badge_kind in ("ok", "error", "testing"):
+            self._invalidate_remote_connection("连接配置已修改，请重新点击「建立连接」同步远端状态。")
+
+    def _invalidate_remote_connection(self, message: str = "") -> None:
+        """连接字段变化或重新保存后，清空已同步的远端状态并禁止启动。"""
+        self._remote_connected = False
+        self._remote_busy = False
+        self._remote_job_summary = ""
+        if not self._closing:
+            if self._connection_badge_kind != "testing":
+                self._set_connection_badge("未连接", "idle")
+            if message:
+                self.test_lbl.setStyleSheet(f"color: {self._palette['muted']};")
+                self.test_lbl.setText(message)
+            self._refresh_start_button()
 
     def _mark_task_dirty(self, *_args: Any) -> None:
         if self._closing:
@@ -1140,6 +1165,7 @@ class RemoteAgentDialog(QDialog):
         self.state.save_gui_settings(updates)
         self._mark_connection_saved()
         self._refresh_token_status()
+        self._invalidate_remote_connection("连接设置已保存，请点击「建立连接」同步远端状态。")
         return updates
 
     def _on_save_connection_clicked(self) -> None:
@@ -1181,6 +1207,20 @@ class RemoteAgentDialog(QDialog):
             self._set_notice("连接设置已保存到本机。", success=True)
         return True
 
+    def _set_connection_inputs_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.edit_url,
+            self.edit_fingerprint,
+            self.btn_fetch_fingerprint,
+            self.edit_ca,
+            self.btn_browse_ca,
+            self.edit_token,
+            self.btn_generate_token,
+            self.btn_save_connection,
+            self.btn_test,
+        ):
+            widget.setEnabled(enabled)
+
     def _test_connection(self) -> None:
         if self._test_worker is not None and self._test_worker.isRunning():
             return
@@ -1191,36 +1231,77 @@ class RemoteAgentDialog(QDialog):
             self.test_lbl.setStyleSheet(f"color: {self._error_text_color()};")
             self.test_lbl.setText(str(exc))
             self._set_notice(str(exc), True)
+            self._refresh_start_button()
             return
         except Exception as exc:
             self._set_notice(f"保存连接配置失败：{exc}", True)
+            self._refresh_start_button()
             return
-        self.btn_test.setEnabled(False)
+        self._set_connection_inputs_enabled(False)
         self.test_lbl.setStyleSheet(f"color: {self._palette['muted']};")
-        self.test_lbl.setText("正在测试连接…")
-        self._set_connection_badge("测试中…", "testing")
-        worker = RemoteConnectivityWorker(dict(self.state.gui_settings), parent=self)
+        self.test_lbl.setText("正在建立连接并同步远端状态…")
+        self._set_connection_badge("连接中…", "testing")
+        self._set_notice("")
+        self._refresh_start_button()
+        worker = RemoteConnectionWorker(dict(self.state.gui_settings), parent=self)
         self._test_worker = worker
         worker.result_ready.connect(self._on_test_result)
         worker.finished.connect(self._on_test_finished)
         worker.start()
 
+    def _remote_job_summary_text(self, job: dict[str, Any] | None) -> str:
+        if not isinstance(job, dict):
+            return ""
+        parts: list[str] = []
+        task = job.get("task")
+        if isinstance(task, str) and task.strip():
+            parts.append(task.strip())
+        job_id = job.get("job_id")
+        if isinstance(job_id, str) and job_id.strip():
+            parts.append(f"任务 {job_id.strip()}")
+        return " · ".join(parts)
+
     def _on_test_result(self, result: RemoteConnectivityResult) -> None:
         if self._closing:
             return
         if result.ok:
-            color = self._success_text_color()
-            self._set_connection_badge("已连接", "ok")
+            self._remote_connected = True
+            self._remote_busy = bool(result.busy)
+            self._remote_job_summary = self._remote_job_summary_text(result.job)
+            self.test_lbl.setStyleSheet(f"color: {self._success_text_color()};")
+            if self._remote_busy:
+                self._set_connection_badge("已连接 · 运行中", "ok")
+                text = f"{result.message}；远端状态：任务运行中，已禁用启动"
+                if self._remote_job_summary:
+                    text += f"（{self._remote_job_summary}）"
+                self.test_lbl.setText(text)
+                self._set_notice(
+                    "已连接并同步远端状态：远端当前有任务运行，已禁用「启动远端任务」"
+                    "以避免重复下发任务；可查看日志或停止任务。",
+                    warning=True,
+                )
+            else:
+                self._set_connection_badge("已连接", "ok")
+                self.test_lbl.setText(f"{result.message}；远端状态：空闲，可以启动任务")
+                self._set_notice(
+                    "已连接并同步远端状态：远端空闲，可以启动远端任务。",
+                    success=True,
+                )
         else:
-            color = self._error_text_color()
+            self._remote_connected = False
+            self._remote_busy = False
+            self._remote_job_summary = ""
             self._set_connection_badge("连接失败", "error")
-        self.test_lbl.setStyleSheet(f"color: {color};")
-        self.test_lbl.setText(result.message)
+            self.test_lbl.setStyleSheet(f"color: {self._error_text_color()};")
+            self.test_lbl.setText(result.message)
+            self._set_notice(result.message, True)
+        self._refresh_start_button()
 
     def _on_test_finished(self) -> None:
         self._test_worker = None
         if not self._closing:
-            self.btn_test.setEnabled(True)
+            self._set_connection_inputs_enabled(True)
+            self._refresh_start_button()
 
     def _shutdown_test_worker(self) -> None:
         worker = self._test_worker
@@ -1313,36 +1394,33 @@ class RemoteAgentDialog(QDialog):
             self._set_notice("当前有任务正在运行，请等待完成或先停止本机任务。", True)
             self._refresh_start_button()
             return
-        try:
-            url, ca, fp = self._validated_connection_fields()
-        except ValueError as exc:
-            self._set_notice(str(exc), True)
+        if not self._remote_connected:
+            self._set_notice(
+                "请先点击「建立连接」同步远端状态，再启动远端任务；连接动作不会发送任务数据。",
+                True,
+            )
+            self._refresh_start_button()
             return
-        token = self.edit_token.text().strip()
-        if not token:
-            self._set_notice("请先填写远端 Agent 令牌并保存连接设置。", True)
-            return
-        if len(token) < 24:
-            self._set_notice("远端 Agent 令牌长度至少需要 24 个字符。", True)
+        if self._remote_busy:
+            self._set_notice(
+                "远端当前有任务正在运行，已禁用启动以避免重复下发任务；"
+                "请等待任务结束后重新建立连接，或先停止远端任务。",
+                True,
+            )
+            self._refresh_start_button()
             return
         task_config = self._collect_task_config()
         if task_config is None:
             return
-        gui_updates = {
-            **self._connection_updates(url, ca, fp),
-            "remote_agent_token": token,
-            **self._task_updates(),
-        }
         try:
-            self.state.save_gui_settings(gui_updates)
+            self.state.save_gui_settings(self._task_updates())
             self.state.save_user_config_fields(task_config)
         except Exception as exc:
-            self._set_notice(f"保存配置失败：{exc}", True)
+            self._set_notice(f"保存任务设置失败：{exc}", True)
             return
-        self._mark_connection_saved()
         self._mark_task_saved()
         task, label, dry_run = self._task_choice()
-        self._set_notice(f"配置已保存，正在向远端下发：{label}", False)
+        self._set_notice(f"任务设置已保存，正在向远端下发：{label}", False)
         try:
             self.state.start_maa_task(task, label, dry_run=dry_run)
         except Exception as exc:
@@ -1351,7 +1429,17 @@ class RemoteAgentDialog(QDialog):
 
     def _refresh_start_button(self) -> None:
         running = bool(getattr(self.state, "is_running", False))
-        self.yesButton.setEnabled(not running)
+        test_running = False
+        if self._test_worker is not None:
+            is_running = getattr(self._test_worker, "isRunning", None)
+            test_running = bool(is_running()) if callable(is_running) else True
+        can_start = (
+            self._remote_connected
+            and not self._remote_busy
+            and not running
+            and not test_running
+        )
+        self.yesButton.setEnabled(can_start)
         self.cancelButton.setEnabled(True)
 
     def _refresh_receipts(self) -> None:

@@ -21,6 +21,8 @@ class RemoteConnectivityResult:
     busy: bool | None = None
     state: str = ""
     error_code: str = ""
+    started: bool = False
+    job: dict[str, Any] | None = None
 
 
 def _redact(text: str, token: str) -> str:
@@ -143,6 +145,134 @@ def test_remote_connection(
         busy=busy,
         state=state,
     )
+
+
+def connect_remote_agent(
+    gui_settings: Mapping[str, Any],
+    *,
+    client_factory: Callable[..., Any] | None = None,
+) -> RemoteConnectivityResult:
+    """建立连接并读取远端任务状态：依次 ping 与 get_status，不发送任务数据。
+
+    只有连接成功后调用方才应允许「启动远端任务」，从而先用远端 running/busy
+    状态同步界面，避免用户在远端任务执行中重复下发任务。
+    """
+    settings = gui_settings if isinstance(gui_settings, Mapping) else {}
+    raw_token = settings.get("remote_agent_token")
+    token = raw_token.strip() if isinstance(raw_token, str) else ""
+    started_at = time.perf_counter()
+    try:
+        factory = create_remote_client if client_factory is None else client_factory
+        client = factory(settings)
+        info = client.ping()
+        status = client.get_status()
+    except RemoteAgentError as exc:
+        return _failure(
+            exc.code,
+            exc.message,
+            latency_ms=_elapsed_ms(started_at),
+            token=token,
+        )
+    except Exception as exc:
+        return _failure(
+            "unexpected_error",
+            str(exc) or exc.__class__.__name__,
+            latency_ms=_elapsed_ms(started_at),
+            token=token,
+        )
+    if not isinstance(info, Mapping):
+        return _failure(
+            "protocol_error",
+            "ping 响应不是对象",
+            latency_ms=_elapsed_ms(started_at),
+            token=token,
+        )
+    if not isinstance(status, Mapping):
+        return _failure(
+            "protocol_error",
+            "get_status 响应不是对象",
+            latency_ms=_elapsed_ms(started_at),
+            token=token,
+        )
+    raw_name = info.get("device_name")
+    device_name = raw_name.strip() if isinstance(raw_name, str) else ""
+    if not device_name:
+        device_name = "远端 Agent"
+
+    raw_busy = status.get("busy")
+    raw_state = status.get("state")
+    state = raw_state.strip() if isinstance(raw_state, str) else ""
+    if isinstance(raw_busy, bool):
+        busy: bool | None = raw_busy
+    elif state in ("running", "stopping"):
+        busy = True
+    elif state in ("idle", "succeeded", "failed", "stopped"):
+        busy = False
+    else:
+        raw_ping_busy = info.get("busy")
+        busy = raw_ping_busy if isinstance(raw_ping_busy, bool) else True
+
+    raw_started = status.get("started")
+    started = raw_started if isinstance(raw_started, bool) else False
+    raw_job = status.get("job")
+    job = dict(raw_job) if isinstance(raw_job, Mapping) else None
+
+    latency = _elapsed_ms(started_at)
+    if busy is True:
+        activity = "当前有任务运行"
+    elif busy is False:
+        activity = "当前空闲"
+    else:
+        activity = ""
+    message = f"连接成功：{device_name}"
+    if activity:
+        message += f"（{activity}）"
+    message += f"，耗时 {latency:.0f} ms"
+    return RemoteConnectivityResult(
+        ok=True,
+        message=message,
+        latency_ms=latency,
+        device_name=device_name,
+        busy=busy,
+        state=state,
+        started=started,
+        job=job,
+    )
+
+
+class RemoteConnectionWorker(QThread):
+    """后台建立连接并同步远端状态，避免阻塞界面。"""
+
+    result_ready = Signal(object)
+
+    def __init__(
+        self,
+        gui_settings: Mapping[str, Any],
+        *,
+        client_factory: Callable[..., Any] | None = None,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self._settings = dict(gui_settings) if isinstance(gui_settings, Mapping) else {}
+        self._client_factory = client_factory
+
+    def run(self) -> None:
+        started_at = time.perf_counter()
+        try:
+            result = connect_remote_agent(
+                self._settings,
+                client_factory=self._client_factory,
+            )
+        except Exception as exc:  # 兜底，保证按钮状态一定恢复
+            raw_token = self._settings.get("remote_agent_token")
+            token = raw_token.strip() if isinstance(raw_token, str) else ""
+            result = RemoteConnectivityResult(
+                ok=False,
+                message=f"连接失败：{_redact(str(exc) or exc.__class__.__name__, token)}",
+                latency_ms=_elapsed_ms(started_at),
+                error_code="unexpected_error",
+            )
+        self.result_ready.emit(result)
 
 
 class RemoteConnectivityWorker(QThread):
