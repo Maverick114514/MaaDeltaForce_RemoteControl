@@ -13,8 +13,36 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
 from agent.remote_protocol import DEFAULT_TASK_CONFIG
+from gui.remote_connectivity import RemoteConnectivityResult
 
 TOKEN = "abcdefghijklmnopqrstuvwxyz012345"
+
+
+class FakeConnectionWorker(QObject):
+    result_ready = Signal(object)
+    finished = Signal()
+    created: list["FakeConnectionWorker"] = []
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.settings = dict(settings)
+        self.started = False
+        self.running = False
+        self.created.append(self)
+
+    def start(self):
+        self.started = True
+        self.running = True
+
+    def isRunning(self):
+        return self.running
+
+    def wait(self):
+        self.running = False
+
+    def finish(self):
+        self.running = False
+        self.finished.emit()
 
 
 class FakeState(QObject):
@@ -96,6 +124,19 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.dialogs.append(dialog)
         return dialog
 
+    def _connect(self, dialog, *, busy=False, state="idle", job=None):
+        dialog._save_connection_fields()
+        dialog._on_test_result(
+            RemoteConnectivityResult(
+                ok=True,
+                message="连接成功：HOME-PC（当前有任务运行）" if busy else "连接成功：HOME-PC（当前空闲）",
+                device_name="HOME-PC",
+                busy=busy,
+                state=state,
+                job=job,
+            )
+        )
+
     def test_large_scrolling_dialog_uses_opaque_native_window_without_fullscreen_overlay(self):
         from PySide6.QtWidgets import QDialog
 
@@ -134,6 +175,10 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.assertEqual(dialog.queue_edits["armor"].toPlainText(), "防弹插板 | 2")
         self.assertEqual(dialog.queue_edits["medical"].toPlainText(), "")
         self.assertEqual(dialog.yesButton.text(), "启动远端任务")
+        self.assertEqual(dialog.btn_test.text(), "建立连接")
+        self.assertFalse(dialog.yesButton.isEnabled())
+        self.assertEqual(dialog.connection_badge.text(), "未连接")
+        self.assertIn("建立连接", dialog.footer_hint.text())
 
     def test_start_saves_all_task_config_and_dispatches_remote_loop(self):
         dialog = self._dialog()
@@ -148,8 +193,9 @@ class RemoteAgentDialogTests(unittest.TestCase):
         dialog.queue_edits["medical"].setPlainText("止痛药 | 3\n绷带 | 1")
         dialog.combo_level.setCurrentIndex(1)
         dialog.combo_plan.setCurrentIndex(1)
+        self._connect(dialog)
         dialog._on_start_clicked()
-        self.assertEqual(len(self.state.saved_gui), 1)
+        self.assertEqual(len(self.state.saved_gui), 2)
         self.assertEqual(
             self.state.saved_gui[0],
             {
@@ -158,6 +204,11 @@ class RemoteAgentDialogTests(unittest.TestCase):
                 "remote_agent_ca_file": r"D:\ca\root.pem",
                 "remote_agent_fingerprint": "",
                 "remote_agent_token": TOKEN,
+            },
+        )
+        self.assertEqual(
+            self.state.saved_gui[1],
+            {
                 "plan_mode": "queue",
                 "env": "prod",
                 "profit_level": "1",
@@ -189,6 +240,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
 
     def test_start_loop_and_dry_run_choices(self):
         dialog = self._dialog()
+        self._connect(dialog)
         dialog._on_start_clicked()
         self.assertEqual(self.state.started[-1]["task"], "BlackSiteProfitLoopEntry")
         self.assertFalse(self.state.started[-1]["dry_run"])
@@ -207,6 +259,7 @@ class RemoteAgentDialogTests(unittest.TestCase):
 
     def test_invalid_queue_and_webhook_do_not_start_or_save(self):
         dialog = self._dialog()
+        self._connect(dialog)
         dialog.queue_edits["tech"].setPlainText("没有分隔符")
         dialog._on_start_clicked()
         self.assertEqual(self.state.started, [])
@@ -422,9 +475,101 @@ class RemoteAgentDialogTests(unittest.TestCase):
         self.state.is_running = True
         dialog = self._dialog()
         self.assertFalse(dialog.yesButton.isEnabled())
+        self._connect(dialog)
+        self.assertFalse(dialog.yesButton.isEnabled())
         self.state.is_running = False
         self.state.task_state_changed.emit(False, "")
         self.assertTrue(dialog.yesButton.isEnabled())
+
+    def test_establish_connection_worker_syncs_status_without_starting_task(self):
+        FakeConnectionWorker.created.clear()
+        dialog = self._dialog()
+        with mock.patch(
+            "gui.remote_agent_dialog.RemoteConnectionWorker", FakeConnectionWorker
+        ):
+            dialog.btn_test.click()
+        self.assertEqual(len(FakeConnectionWorker.created), 1)
+        worker = FakeConnectionWorker.created[0]
+        self.assertTrue(worker.started)
+        self.assertEqual(worker.settings["remote_agent_url"], "https://agent.example:8765")
+        self.assertEqual(worker.settings["remote_agent_token"], TOKEN)
+        self.assertEqual(self.state.saved_user, [])
+        self.assertEqual(self.state.started, [])
+        self.assertFalse(dialog.btn_test.isEnabled())
+        self.assertFalse(dialog.yesButton.isEnabled())
+        self.assertIn("正在建立连接", dialog.test_lbl.text())
+        self.assertEqual(dialog.connection_badge.text(), "连接中…")
+
+        worker.result_ready.emit(
+            RemoteConnectivityResult(
+                ok=True,
+                message="连接成功：HOME-PC（当前空闲）",
+                device_name="HOME-PC",
+                busy=False,
+                state="idle",
+            )
+        )
+        self.assertEqual(dialog.connection_badge.text(), "已连接")
+        self.assertFalse(dialog.yesButton.isEnabled())
+        self.assertIn("远端状态：空闲", dialog.test_lbl.text())
+        worker.finish()
+        self.assertTrue(dialog.btn_test.isEnabled())
+        self.assertTrue(dialog.yesButton.isEnabled())
+        self.assertEqual(self.state.started, [])
+
+    def test_connect_busy_remote_disables_start_and_blocks_duplicate_dispatch(self):
+        dialog = self._dialog()
+        self._connect(
+            dialog,
+            busy=True,
+            state="running",
+            job={"job_id": "job-1", "task": "BlackSiteProfitLoopEntry"},
+        )
+        self.assertEqual(dialog.connection_badge.text(), "已连接 · 运行中")
+        self.assertFalse(dialog.yesButton.isEnabled())
+        self.assertIn("任务运行中", dialog.test_lbl.text())
+        self.assertIn("job-1", dialog.test_lbl.text())
+        self.assertIn("重复下发", dialog.notice_lbl.text())
+
+        dialog._on_start_clicked()
+        self.assertEqual(self.state.started, [])
+        self.assertIn("远端当前有任务", dialog.notice_lbl.text())
+
+    def test_connection_field_change_invalidates_remote_state_and_start(self):
+        dialog = self._dialog()
+        self._connect(dialog)
+        self.assertTrue(dialog.yesButton.isEnabled())
+        dialog.edit_url.setText("https://other.example:9443")
+        self.assertEqual(dialog.connection_badge.text(), "未连接")
+        self.assertFalse(dialog.yesButton.isEnabled())
+        self.assertIn("重新点击「建立连接」", dialog.test_lbl.text())
+
+        dialog._on_start_clicked()
+        self.assertEqual(self.state.started, [])
+
+    def test_saving_connection_requires_reconnect_before_start(self):
+        dialog = self._dialog()
+        self._connect(dialog)
+        self.assertTrue(dialog.yesButton.isEnabled())
+        dialog.btn_save_connection.click()
+        self.assertFalse(dialog.yesButton.isEnabled())
+        self.assertEqual(dialog.connection_badge.text(), "未连接")
+        self.assertIn("建立连接", dialog.test_lbl.text())
+
+    def test_start_without_connection_does_not_start_or_save(self):
+        dialog = self._dialog()
+        self.assertFalse(dialog.yesButton.isEnabled())
+        dialog._on_start_clicked()
+        self.assertEqual(self.state.started, [])
+        self.assertEqual(self.state.saved_gui, [])
+        self.assertEqual(self.state.saved_user, [])
+        self.assertIn("请先点击「建立连接」", dialog.notice_lbl.text())
+
+    def test_apply_status_does_not_enable_start_while_synced_busy(self):
+        dialog = self._dialog()
+        self._connect(dialog, busy=True, state="running")
+        self.state.remote_status_changed.emit("远端运行中")
+        self.assertFalse(dialog.yesButton.isEnabled())
 
 
 class DashboardRemoteAgentUiTests(unittest.TestCase):

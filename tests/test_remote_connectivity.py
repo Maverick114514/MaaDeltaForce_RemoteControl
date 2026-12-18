@@ -8,8 +8,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from agent.remote_client import RemoteAgentError
 from gui.remote_connectivity import (
+    RemoteConnectionWorker,
     RemoteConnectivityResult,
     RemoteConnectivityWorker,
+    connect_remote_agent,
     test_remote_connection,
 )
 
@@ -185,6 +187,132 @@ class RemoteConnectivityHelperTests(unittest.TestCase):
         )
         self.assertFalse(result.ok)
         self.assertIn("boom", result.message)
+
+
+class FakeStatusClient(FakePingClient):
+    def __init__(self, status=None, ping_result=None, error=None, status_error=None):
+        super().__init__(ping_result, error)
+        self.status = (
+            status
+            if status is not None
+            else {"state": "idle", "busy": False, "started": False, "job": None}
+        )
+        self.status_error = status_error
+        self.status_calls = 0
+        self.calls = []
+
+    def ping(self):
+        self.calls.append("ping")
+        return super().ping()
+
+    def get_status(self):
+        self.status_calls += 1
+        self.calls.append("get_status")
+        if self.status_error is not None:
+            raise self.status_error
+        return self.status
+
+
+class RemoteConnectionHelperTests(unittest.TestCase):
+    def test_connect_pings_then_syncs_status_without_sending_start(self):
+        client = FakeStatusClient(
+            ping_result={"device_name": "HOME-PC", "busy": False, "state": "idle"},
+            status={
+                "state": "idle",
+                "busy": False,
+                "started": False,
+                "job": None,
+            },
+        )
+        result = connect_remote_agent(SETTINGS, client_factory=lambda s: client)
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.device_name, "HOME-PC")
+        self.assertIs(result.busy, False)
+        self.assertEqual(result.state, "idle")
+        self.assertFalse(result.started)
+        self.assertIsNone(result.job)
+        self.assertIn("当前空闲", result.message)
+        self.assertEqual(client.calls, ["ping", "get_status"])
+
+    def test_connect_success_busy_running_includes_job(self):
+        job = {"job_id": "job-42", "task": "BlackSiteProfitLoopEntry"}
+        client = FakeStatusClient(
+            ping_result={"device_name": "HOME-PC"},
+            status={
+                "state": "running",
+                "busy": True,
+                "started": True,
+                "job": job,
+            },
+        )
+        result = connect_remote_agent(SETTINGS, client_factory=lambda s: client)
+
+        self.assertTrue(result.ok)
+        self.assertIs(result.busy, True)
+        self.assertEqual(result.state, "running")
+        self.assertTrue(result.started)
+        self.assertEqual(result.job, job)
+        self.assertIn("当前有任务运行", result.message)
+
+    def test_connect_terminal_job_is_not_busy(self):
+        client = FakeStatusClient(
+            ping_result={"device_name": "HOME-PC"},
+            status={
+                "state": "succeeded",
+                "busy": False,
+                "started": True,
+                "job": {"job_id": "job-9", "task": "EnterBlackSiteEntry"},
+            },
+        )
+        result = connect_remote_agent(SETTINGS, client_factory=lambda s: client)
+        self.assertTrue(result.ok)
+        self.assertIs(result.busy, False)
+        self.assertEqual(result.state, "succeeded")
+
+    def test_connect_status_error_fails_even_when_ping_succeeds(self):
+        client = FakeStatusClient(
+            ping_result={"device_name": "HOME-PC", "busy": False},
+            status_error=RemoteAgentError("unauthorized", f"bad {TOKEN}", status=401),
+        )
+        result = connect_remote_agent(SETTINGS, client_factory=lambda s: client)
+        self.assertFalse(result.ok)
+        self.assertIn("认证失败", result.message)
+        self.assertNotIn(TOKEN, result.message)
+
+    def test_connect_invalid_status_response_is_protocol_error(self):
+        client = FakeStatusClient(
+            ping_result={"device_name": "HOME-PC"},
+            status=["not", "a", "mapping"],
+        )
+        result = connect_remote_agent(SETTINGS, client_factory=lambda s: client)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, "protocol_error")
+        self.assertIn("get_status", result.message)
+
+
+class RemoteConnectionWorkerTests(unittest.TestCase):
+    def test_worker_emits_synced_status_from_injected_client(self):
+        client = FakeStatusClient(
+            ping_result={"device_name": "HOME-PC"},
+            status={
+                "state": "running",
+                "busy": True,
+                "started": True,
+                "job": {"job_id": "job-1", "task": "BlackSiteCraftLoopEntry"},
+            },
+        )
+        worker = RemoteConnectionWorker(SETTINGS, client_factory=lambda s: client)
+        results = []
+        worker.result_ready.connect(results.append)
+
+        worker.run()
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].ok)
+        self.assertIs(results[0].busy, True)
+        self.assertEqual(results[0].job["job_id"], "job-1")
+        self.assertEqual(client.calls, ["ping", "get_status"])
 
 
 class RemoteConnectivityWorkerTests(unittest.TestCase):
